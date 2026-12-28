@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_secs(30);
 const RETRY_MINUTES: i64 = 5;
+/// Longer, because servers on the internet block addresses that fail often.
+const RETRY_MINUTES_ROUTE: i64 = 30;
 const MIN_PASSWORD: usize = 12;
 /// Kept identical to LaptopBackup, so its snapshots stay part of the same history.
 pub const TAG_FILES: &str = "laptop";
@@ -277,7 +279,7 @@ impl Engine {
         };
         let mut access = Access::Direct;
         if let Some(n) = &config.settings.nas {
-            // Without work there is no reason to look further than this network
+            // Without work there is no reason to contact the server of a route
             access = if work.is_some() {
                 reach(&config)
             } else if same_network(n) {
@@ -333,7 +335,8 @@ impl Engine {
                 t
             }
             Err(Failure::Other(e)) => {
-                self.lock().retry_after = Some(Local::now() + Days::minutes(RETRY_MINUTES));
+                let minutes = if matches!(access, Access::Route(_)) { RETRY_MINUTES_ROUTE } else { RETRY_MINUTES };
+                self.lock().retry_after = Some(Local::now() + Days::minutes(minutes));
                 format!("{e:#}")
             }
         };
@@ -352,7 +355,7 @@ impl Engine {
             bail!("restic was not found at {}.", exe.display());
         }
         let (repository, options) = match access {
-            Access::Route(r) => (r.repository_url(&config.settings), r.restic_options()),
+            Access::Route(r) => (r.repository_url(&config.settings), r.restic_options(&self.paths)),
             _ => (config.settings.repository_url(), vec![]),
         };
         Ok(Restic {
@@ -755,9 +758,9 @@ impl Engine {
         }
         let moved = !c.settings.repository.is_empty() && c.settings.repository_url() != settings.repository_url();
         c.settings = settings;
-        if moved {
-            // It was loaded for the previous NAS
-            c.route = None;
+        if moved && c.route.take().is_some() {
+            // It leads to the previous repository
+            Route::uninstall(&self.paths)?;
         }
         c.save(&self.paths)?;
         self.lock().config = Some(c);
@@ -780,14 +783,17 @@ impl Engine {
             bail!("A job is running. Wait for it or pause it first.");
         }
         match route {
-            Some(r) => {
-                r.validate()?;
+            Some(mut r) => {
                 if c.settings.nas.is_none() {
                     bail!("A route needs a NAS in the settings.");
                 }
+                r.install(&self.paths)?;
                 c.route = Some(r);
             }
-            None => c.route = None,
+            None => {
+                Route::uninstall(&self.paths)?;
+                c.route = None;
+            }
         }
         c.save(&self.paths)?;
         let mut s = self.lock();
@@ -822,7 +828,7 @@ impl Engine {
                 bail!("The NAS did not accept the local connection, so the two could not be compared.");
             }
             if id(&Access::Direct)? != far {
-                bail!("{} leads to a different repository. Correct the address in the file.", route.name);
+                bail!("{} leads to a different repository. Correct \"repository\" in the file.", route.name);
             }
         }
         Ok(())

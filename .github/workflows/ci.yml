@@ -57,7 +57,7 @@ jobs:
 
       - name: Back up through a route when the NAS is elsewhere
         if: success() || failure()
-        timeout-minutes: 8
+        timeout-minutes: 12
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts\route-test.ps1
 

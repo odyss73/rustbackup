@@ -125,7 +125,7 @@ pub struct Config {
     pub settings: Settings,
     pub nas_password: String,
     pub repository_password: String,
-    /// Not part of the settings that clients see.
+    /// Not part of the settings that clients see. Its key is in a file of its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<Route>,
 }
