@@ -57,8 +57,17 @@ jobs:
 
       - name: Back up through a route when the NAS is elsewhere
         if: success() || failure()
+        timeout-minutes: 8
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts\route-test.ps1
+
+      - name: Temporary early package
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustbackup-route-test
+          path: |
+            rustbackup-windows-x64.zip
+            SHA256SUMS
 
       - name: Restore a PC onto a virtual disk
         shell: powershell

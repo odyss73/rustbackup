@@ -36,8 +36,8 @@ New-SmbShare -Name RBROUTE -Path "$root\share" -FullAccess rbroute | Out-Null
 $env:RESTIC_PASSWORD = 'route-test-password'
 & $restic init --quiet -r "$root\share\restic"
 if ($LASTEXITCODE -ne 0) { throw 'restic init failed' }
-$nic = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' | Sort-Object RouteMetric | Select-Object -First 1).InterfaceIndex
-New-NetIPAddress -InterfaceIndex $nic -IPAddress $ip -PrefixLength 32 -SkipAsSource $true | Out-Null
+# On the loopback interface: a fixed address on the real one would end its DHCP lease
+New-NetIPAddress -InterfaceAlias 'Loopback Pseudo-Interface 1' -IPAddress $ip -PrefixLength 32 | Out-Null
 Start-Sleep -Seconds 5
 
 $env:RUSTBACKUP_REPO_PASSWORD = 'route-test-password'
