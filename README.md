@@ -52,10 +52,29 @@ The installer downloads restic and wimlib and verifies their checksums.
 
 - One PC per repository. After an interruption, rustbackup removes the locks it finds there.
 - The automatic tests cover file backups on Windows. NAS logins and system images are tested by hand only.
-- Restoring a system image needs a bootable USB stick, which this repository does not build yet.
+- The restore USB starts 64-bit Intel and AMD PCs with UEFI. It restores drive C. Other drives
+  are restored from the panel afterwards.
+- BitLocker is off on a restored disk until you turn it on again.
 - On Modern Standby laptops Windows can slow everything down while the display is off.
   There is a setting that keeps the display on during a backup while the panel is open.
 - Drives that Windows cannot read, such as Linux partitions, are shown but not backed up.
+
+## Rebuild a whole PC
+
+One USB stick serves all PCs that back up to the same share or drive. Each PC needs its own
+repository folder there, and **Also Windows and the programs** turned on in its settings.
+
+1. On every PC, open **Restore USB** in the panel and save its drivers. The stick needs them to
+   find the network and the disk of that PC.
+2. On one PC, connect a USB stick of 8 GB or more and create it. Everything on it is erased.
+   Create it again after you add a PC.
+3. To restore, start the PC from the stick. It asks for the NAS password, shows the computers
+   that have a backup, and asks for the encryption password of the one you choose. Then you
+   choose the backups and the disk, and type `ERASE` and the number of the disk.
+
+The stick contains no passwords and no backups, only the address, the share and the user name
+of the NAS. A restore that is cut off while it copies files continues from where it stopped when
+you start from the stick again.
 
 ## Command line
 
@@ -81,7 +100,6 @@ for how the parts fit together, and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Roadmap
 
-- Build the restore USB stick from the panel
 - Browse the files inside a backup
 - Notifications and a tray icon
 - Back up partitions that Windows cannot read

@@ -15,6 +15,7 @@
 | `crates/core` | Settings, engine, restic runner, pipe protocol, Windows layer |
 | `crates/service` | Service entry point and command line |
 | `crates/gui` | Panel, built with egui |
+| `crates/restore` | Text program that runs from the restore USB stick |
 
 ## Jobs
 
@@ -37,6 +38,34 @@ Only the few packs that were being written at that moment (64 MB each) are sent 
 - A missing repository is created only before the first successful backup. Later it is an error,
   because a new empty one would hide the loss.
 - A rejected NAS login stops the schedule until it is corrected, so the NAS does not block the PC.
+
+## Restore USB
+
+`scripts/restore-usb.ps1` takes the Windows RE image of the PC it runs on, adds the network and
+storage drivers of all PCs, restic, wimlib and `rustbackup-restore.exe`, and writes it to a stick.
+
+The storage holds one folder that no single PC owns:
+
+```
+restore-kit\drivers\NAME\      drivers of a PC, with its model in computer.json
+restore-kit\computers\NAME.json which repository belongs to which PC, written before each job
+```
+
+The stick finds repositories by their structure in the first two folder levels, so a PC without
+these notes is listed too, by its folder name. Names, models and drivers are stored unencrypted.
+
+A restore has these steps:
+
+1. `diskpart` creates an EFI, a reserved and a Windows partition.
+2. `restic dump` streams the system image into `wimlib-imagex apply`, without local space.
+3. `bcdboot` writes the boot files. In the offline registry the new partition becomes drive C
+   and the common storage drivers are set to start.
+4. If the model of the PC matches saved drivers, or the user picks some, `dism` adds them.
+5. `restic restore` brings the personal files. Folders that the image holds are left out, because
+   programs must match the registry they were saved with. `rustbackup-unfinished.json` on the
+   disk marks this step, so that a restart continues it.
+
+`scripts/restore-test.ps1` and `scripts/usb-test.ps1` run this against virtual disks in CI.
 
 ## Security
 
