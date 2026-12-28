@@ -63,6 +63,11 @@ jobs:
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts\usb-test.ps1
 
+      - name: Start a virtual PC from the restore USB
+        shell: powershell
+        timeout-minutes: 25
+        run: powershell -ExecutionPolicy Bypass -File scripts\boot-test.ps1
+
       - name: Uninstall
         shell: powershell
         run: |

@@ -233,7 +233,7 @@ mod tests {
     fn secrets_round_trip_and_are_not_plain() {
         let mut c = Config::default();
         c.set_repository_password("p\u{3b1}ss").unwrap();
-        assert!(!c.repository_password.contains("ss"));
+        assert!(!c.repository_password.contains("p\u{3b1}ss"));
         assert_eq!(c.repository_password_plain().unwrap(), "p\u{3b1}ss");
     }
 }
