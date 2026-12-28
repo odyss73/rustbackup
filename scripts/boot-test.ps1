@@ -5,15 +5,20 @@ param([string]$Accel = 'tcg')
 $ErrorActionPreference = 'Stop'
 $root = 'C:\rb-restore-test'
 $ProgressPreference = 'SilentlyContinue'
-choco install qemu -y --no-progress | Select-Object -Last 3 | Out-Host
-$qemu = 'C:\Program Files\qemu'
-Get-ChildItem "$qemu\share\edk2-x86_64*" | ForEach-Object { Write-Host $_.Name $_.Length }
+# The runner has MSYS2, whose servers are much faster than those of the Windows installer
+$ErrorActionPreference = 'Continue'
+C:\msys64\usr\bin\bash.exe -lc 'pacman -Sy --noconfirm --needed mingw-w64-x86_64-qemu' 2>&1 | Select-Object -Last 3 | Out-Host
+$ErrorActionPreference = 'Stop'
+$qemu = 'C:\msys64\mingw64\bin'
+$firmware = 'C:\msys64\mingw64\share\qemu'
+$env:PATH = "$qemu;$env:PATH"
+Get-ChildItem "$firmware\edk2-x86_64*" | ForEach-Object { Write-Host $_.Name $_.Length }
 & "$qemu\qemu-img.exe" create -f qcow2 "$root\pc.qcow2" 20G | Out-Host
 # Empty flash: the firmware formats it at the first start
 [IO.File]::WriteAllBytes("$root\vars.fd", [byte[]](,0xFF * 540672))
 
 $options = @('-machine', 'q35', '-accel', $(if ($Accel -eq 'whpx') { 'whpx,kernel-irqchip=off' } else { 'tcg,thread=multi,tb-size=1024' }), '-cpu', 'Nehalem', '-smp', '4', '-m', '4096',
-    '-drive', "if=pflash,format=raw,readonly=on,file=`"$qemu\share\edk2-x86_64-code.fd`"",
+    '-drive', "if=pflash,format=raw,readonly=on,file=`"$firmware\edk2-x86_64-code.fd`"",
     '-drive', "if=pflash,format=raw,file=$root\vars.fd",
     '-drive', "if=none,id=stick,format=vpc,snapshot=on,file=$root\stick.vhd", '-device', 'qemu-xhci', '-device', 'usb-storage,drive=stick,removable=on,bootindex=0',
     '-drive', "if=none,id=pc,format=qcow2,file=$root\pc.qcow2", '-device', 'nvme,drive=pc,serial=rbtest',
