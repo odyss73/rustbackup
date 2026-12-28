@@ -88,10 +88,8 @@ Assert ($r.Text -match '1\. TOWER') 'the list shows the name of the computer'
 
 $parts = Get-Partition -DiskNumber $disk
 $w = ($parts | Where-Object { $_.Type -eq 'Basic' }).DriveLetter
-# Get-Partition can leave out the letter of an EFI partition, so it is found by its name
-$s = (Get-Volume | Where-Object { $_.FileSystemLabel -eq 'SYSTEM' -and $_.DriveLetter -and $_.Size -lt 400MB } | Select-Object -First 1).DriveLetter
-$parts | Format-Table PartitionNumber, Type, DriveLetter, Size | Out-Host
-cmd /c "dir /s /b ${s}:\ 2>&1" | Select-Object -First 12 | Out-Host
+# PowerShell hides the letter of an EFI partition. The program takes the two last free ones.
+$s = 'V'
 Assert ((Get-Content "${w}:\rb-files\me\letter.txt") -eq 'my letter') 'personal files are back'
 Assert ((Get-Content "${w}:\Program Files\App\app.txt") -eq 'from the image') 'programs are back'
 Assert (-not (Test-Path "${w}:\Program Files\rb-app")) 'programs come from the image only'

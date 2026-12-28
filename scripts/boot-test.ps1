@@ -6,9 +6,10 @@ $root = 'C:\rb-restore-test'
 $ProgressPreference = 'SilentlyContinue'
 choco install qemu -y --no-progress | Select-Object -Last 3 | Out-Host
 $qemu = 'C:\Program Files\qemu'
-Get-ChildItem "$qemu\share\edk2-x86_64*", "$qemu\share\edk2-i386-vars*" | ForEach-Object { Write-Host $_.Name }
+Get-ChildItem "$qemu\share\edk2-x86_64*" | ForEach-Object { Write-Host $_.Name $_.Length }
 & "$qemu\qemu-img.exe" create -f qcow2 "$root\pc.qcow2" 20G | Out-Host
-Copy-Item "$qemu\share\edk2-i386-vars.fd" "$root\vars.fd" -Force
+# Empty flash: the firmware formats it at the first start
+[IO.File]::WriteAllBytes("$root\vars.fd", [byte[]](,0xFF * 540672))
 
 $options = @('-machine', 'q35', '-accel', 'whpx,kernel-irqchip=off', '-accel', 'tcg,thread=multi', '-cpu', 'qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16', '-smp', '4', '-m', '4096',
     '-drive', "if=pflash,format=raw,readonly=on,file=`"$qemu\share\edk2-x86_64-code.fd`"",
