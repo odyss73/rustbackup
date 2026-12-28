@@ -65,7 +65,10 @@ A restore has these steps:
    programs must match the registry they were saved with. `rustbackup-unfinished.json` on the
    disk marks this step, so that a restart continues it.
 
-`scripts/restore-test.ps1` and `scripts/usb-test.ps1` run this against virtual disks in CI.
+In CI, `scripts/restore-test.ps1` and `scripts/usb-test.ps1` run this against virtual disks, and
+`scripts/boot-test.ps1` starts a virtual PC from the stick and restores through the network. The
+system image in these tests is a small stand-in, so they do not prove that a full Windows starts
+afterwards. Wi-Fi is not tested either.
 
 ## Security
 

@@ -4,15 +4,28 @@
 $ErrorActionPreference = 'Stop'
 $root = 'C:\rb-restore-test'
 $ProgressPreference = 'SilentlyContinue'
-choco install qemu -y --no-progress | Select-Object -Last 3 | Out-Host
-$qemu = 'C:\Program Files\qemu'
-Get-ChildItem "$qemu\share\edk2-x86_64*" | ForEach-Object { Write-Host $_.Name $_.Length }
+# The runner has MSYS2, whose servers are much faster than those of the Windows installer
+$ErrorActionPreference = 'Continue'
+C:\msys64\usr\bin\bash.exe -lc 'pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-qemu' 2>&1 | Select-Object -Last 3 | Out-Host
+$ErrorActionPreference = 'Stop'
+$qemu = 'C:\msys64\ucrt64\bin'
+$firmware = 'C:\msys64\ucrt64\share\qemu'
+$env:PATH = "$qemu;$env:PATH"
+Get-ChildItem "$firmware\edk2-x86_64*" | ForEach-Object { Write-Host $_.Name $_.Length }
 & "$qemu\qemu-img.exe" create -f qcow2 "$root\pc.qcow2" 20G | Out-Host
-# Empty flash: the firmware formats it at the first start
-[IO.File]::WriteAllBytes("$root\vars.fd", [byte[]](,0xFF * 540672))
+# Empty UEFI variables: erased flash (FF) with the two headers that the firmware expects
+$vars = [byte[]](,0xFF * 540672)
+$headers = @{
+    0       = '000000000000000000000000000000008d2bf1ff96768b4ca9852747075b4f5000400800000000005f465648fffe04004800afb80000000284000000001000000000000000000000782cf3aa7b949a43a1802e144ec37792b8ff03005afe000000000000'
+    0x41000 = '2b29589e687c7d49a0ce6500fd9f1b952caf2c64feffffffe00f000000000000'
+}
+foreach ($at in $headers.Keys) {
+    for ($i = 0; $i -lt $headers[$at].Length / 2; $i++) { $vars[$at + $i] = [Convert]::ToByte($headers[$at].Substring(2 * $i, 2), 16) }
+}
+[IO.File]::WriteAllBytes("$root\vars.fd", $vars)
 
-$options = @('-machine', 'q35', '-accel', 'whpx,kernel-irqchip=off', '-accel', 'tcg,thread=multi', '-cpu', 'qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16', '-smp', '4', '-m', '4096',
-    '-drive', "if=pflash,format=raw,readonly=on,file=`"$qemu\share\edk2-x86_64-code.fd`"",
+$options = @('-machine', 'q35', '-accel', 'tcg,thread=multi,tb-size=1024', '-cpu', 'Nehalem', '-smp', '4', '-m', '4096',
+    '-drive', "if=pflash,format=raw,readonly=on,file=`"$firmware\edk2-x86_64-code.fd`"",
     '-drive', "if=pflash,format=raw,file=$root\vars.fd",
     '-drive', "if=none,id=stick,format=vpc,snapshot=on,file=$root\stick.vhd", '-device', 'qemu-xhci', '-device', 'usb-storage,drive=stick,removable=on,bootindex=0',
     '-drive', "if=none,id=pc,format=qcow2,file=$root\pc.qcow2", '-device', 'nvme,drive=pc,serial=rbtest',
@@ -47,13 +60,31 @@ function Send-Line([string]$Text) {
     Send-Monitor 'sendkey ret'
 }
 try {
-    # 127.0.0.1 does not answer inside the virtual PC, so the program asks what to do
-    for ($i = 1; $i -le 16; $i++) { Start-Sleep -Seconds 25; Show-Screen "start-$i" }
+    # Without hardware acceleration Windows PE needs about three minutes. 127.0.0.1 does not
+    # answer inside the virtual PC, so the program then asks what to do.
+    Start-Sleep -Seconds 300
+    Show-Screen 'start'
     foreach ($a in 'a', '10.0.2.2', 'Nas-Test-4711!', '1', 'second computer password', '', '') { Send-Line $a; Start-Sleep -Seconds 4 }
-    for ($i = 1; $i -le 3; $i++) { Start-Sleep -Seconds 15; Show-Screen "chosen-$i" }
-    foreach ($a in '0', '1', 'ERASE 0') { Send-Line $a; Start-Sleep -Seconds 5; Show-Screen "disk-$a" }
-    for ($i = 1; $i -le 10; $i++) { Start-Sleep -Seconds 20; Show-Screen "restore-$i" }
+    Start-Sleep -Seconds 30
+    Show-Screen 'disks'
+    foreach ($a in '0', '1', 'ERASE 0') { Send-Line $a; Start-Sleep -Seconds 5 }
+    Start-Sleep -Seconds 200
+    Show-Screen 'end'
+    Send-Monitor 'quit'
+    if (-not $p.WaitForExit(30000)) { throw 'The virtual PC did not stop.' }
 } finally {
     if (-not $p.HasExited) { $p.Kill() }
     Get-Content "$root\qemu.txt" | Out-Host
 }
+
+# --- what is on the disk of the virtual PC now ---
+& "$qemu\qemu-img.exe" convert -O vhdx "$root\pc.qcow2" "$root\pc.vhdx"
+$disk = Mount-DiskImage -ImagePath "$root\pc.vhdx" -PassThru | Get-Disk
+$part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' }
+if (-not [int][char]$part.DriveLetter) { $part | Add-PartitionAccessPath -AssignDriveLetter; $part = $part | Get-Partition }
+$w = $part.DriveLetter
+if ((Get-Content "${w}:\rb-files\me\letter.txt") -ne 'my letter') { throw 'The files were not restored.' }
+if ((Get-Content "${w}:\Program Files\App\app.txt") -ne 'from the image') { throw 'The programs were not restored.' }
+if (Test-Path "${w}:\rustbackup-unfinished.json") { throw 'The restore did not end.' }
+Dismount-DiskImage -ImagePath "$root\pc.vhdx" | Out-Null
+Write-Host 'Boot test OK'
