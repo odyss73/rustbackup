@@ -78,6 +78,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: rustbackup-windows-x64
-      - run: gh release create "$GITHUB_REF_NAME" rustbackup-windows-x64.zip SHA256SUMS --repo "$GITHUB_REPOSITORY" --generate-notes --prerelease
+      - name: Attach the package, whether or not the release page exists already
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --generate-notes --prerelease
+          gh release upload "$GITHUB_REF_NAME" rustbackup-windows-x64.zip SHA256SUMS --clobber
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
