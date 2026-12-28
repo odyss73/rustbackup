@@ -296,6 +296,10 @@ impl App {
                 ui.strong(l.t("Storage", "Αποθήκευση"));
                 match s.nas_online {
                     Some(true) => drop(ui.colored_label(GOOD, l.t("NAS on this network", "Το NAS είναι στο δίκτυο"))),
+                    Some(false) if s.route.is_some() => {
+                        let t = l.t("Away from the NAS, backing up through", "Μακριά από το NAS, backup μέσω");
+                        drop(ui.label(format!("{t} {}", s.route.as_deref().unwrap_or_default())))
+                    }
                     Some(false) => {
                         drop(ui.colored_label(WARN, l.t("NAS not on this network", "Το NAS δεν είναι στο δίκτυο")))
                     }

@@ -1,6 +1,7 @@
 //! Messages between the service and its clients: one JSON line each way per connection.
 
 use crate::config::Settings;
+use crate::route::Route;
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
@@ -84,6 +85,8 @@ pub struct Status {
     pub history: History,
     pub next_run: Option<DateTime<Local>>,
     pub nas_online: Option<bool>,
+    /// Name of the way to the NAS from other networks, when one is loaded.
+    pub route: Option<String>,
     pub storage_free: Option<u64>,
     pub storage_total: Option<u64>,
     pub on_ac_power: Option<bool>,
@@ -150,12 +153,21 @@ pub enum Request {
         folder: String,
         target: String,
     },
+    /// Loads another way to the NAS, or removes it.
+    SetRoute {
+        route: Option<Box<Route>>,
+    },
+    /// Opens the repository through the route.
+    TestRoute,
 }
 
 impl Request {
     /// These can expose files of other users or change what runs as LocalSystem.
     pub fn needs_admin(&self) -> bool {
-        matches!(self, Self::Configure { .. } | Self::Restore { .. } | Self::Log { .. })
+        matches!(
+            self,
+            Self::Configure { .. } | Self::Restore { .. } | Self::Log { .. } | Self::SetRoute { .. } | Self::TestRoute
+        )
     }
 }
 

@@ -30,6 +30,10 @@ pub struct Restic {
     pub repository: String,
     pub password: String,
     pub cache: PathBuf,
+    /// Global options.
+    pub options: Vec<String>,
+    /// Reached through a route and not on the local network.
+    pub remote: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,7 +141,7 @@ fn forward(r: impl Read + Send + 'static, tx: mpsc::Sender<Event>, wrap: fn(Stri
 }
 
 impl Restic {
-    /// restic with its repository and password set, and without arguments.
+    /// restic with its repository, password and global options, and without a command.
     pub fn command(&self) -> Command {
         let mut c = Command::new(&self.exe);
         // Nothing from the environment of the service may redirect restic
@@ -151,6 +155,7 @@ impl Restic {
             .env("RESTIC_CACHE_DIR", &self.cache)
             .env("RESTIC_PACK_SIZE", "64")
             .env("RESTIC_PROGRESS_FPS", "1")
+            .args(&self.options)
             .stdin(Stdio::null());
         crate::platform::prepare(&mut c);
         c
@@ -247,7 +252,7 @@ impl Restic {
             let idle = now - bytes.moved.max(io.moved);
             p.idle_seconds = idle.as_secs();
             if idle >= STALL && !stalled {
-                log("WARNING: no progress for 5 minutes. The disk or the NAS is not answering.");
+                log("WARNING: no progress for 5 minutes. The disk, the network or the NAS is not answering.");
             }
             stalled = idle >= STALL;
             if now >= next_log {

@@ -9,6 +9,7 @@ use crate::platform::{self, KeepAwake, ShareError, SystemMutex};
 use crate::proto::*;
 use crate::restic::{self, Outcome, Restic};
 use crate::restore_kit;
+use crate::route::Route;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Duration as Days, Local};
 use std::ffi::OsString;
@@ -20,6 +21,8 @@ use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_secs(30);
 const RETRY_MINUTES: i64 = 5;
+/// Longer, because servers on the internet block addresses that fail often.
+const RETRY_MINUTES_ROUTE: i64 = 30;
 const MIN_PASSWORD: usize = 12;
 /// Kept identical to LaptopBackup, so its snapshots stay part of the same history.
 pub const TAG_FILES: &str = "laptop";
@@ -169,6 +172,24 @@ fn dir_names(p: &Path) -> Result<Vec<String>> {
     Ok(v)
 }
 
+/// How the repository is reached right now.
+#[derive(Clone)]
+enum Access {
+    Direct,
+    Route(Box<Route>),
+    Offline,
+}
+
+/// The local network always comes first. A route is tried only when the NAS is not there.
+fn reach(c: &Config) -> Access {
+    match (&c.settings.nas, &c.route) {
+        (None, _) => Access::Direct,
+        (Some(n), _) if same_network(n) => Access::Direct,
+        (Some(_), Some(r)) if r.reachable() => Access::Route(Box::new(r.clone())),
+        _ => Access::Offline,
+    }
+}
+
 enum Failure {
     Login(String),
     Offline,
@@ -256,10 +277,24 @@ impl Engine {
             }
             (config, work)
         };
+        let mut access = Access::Direct;
         if let Some(n) = &config.settings.nas {
-            let online = same_network(n);
-            self.lock().nas_online = Some(online);
-            if !online && work.is_some() {
+            // Without work there is no reason to contact the server of a route
+            access = if work.is_some() {
+                reach(&config)
+            } else if same_network(n) {
+                Access::Direct
+            } else {
+                Access::Offline
+            };
+            self.lock().nas_online = Some(matches!(access, Access::Direct));
+            let usable = match (&access, &work) {
+                (Access::Direct, _) => true,
+                (Access::Route(r), Some(Work::Scheduled(k))) => r.allows(*k),
+                (Access::Route(_), _) => true,
+                (Access::Offline, _) => false,
+            };
+            if !usable && work.is_some() {
                 self.lock().phase = Phase::WaitingForNas;
                 if matches!(work, Some(Work::Restore(_))) {
                     self.fail("The NAS is not on this network, so the restore did not start.".into());
@@ -274,7 +309,7 @@ impl Engine {
             Work::Scheduled(k) => *k,
             Work::Restore(_) => JobKind::Restore,
         };
-        let result = self.execute(&config, &work, kind);
+        let result = self.execute(&config, &access, &work, kind);
         let mut s = self.lock();
         s.job = None;
         s.phase = Phase::Idle;
@@ -300,7 +335,8 @@ impl Engine {
                 t
             }
             Err(Failure::Other(e)) => {
-                self.lock().retry_after = Some(Local::now() + Days::minutes(RETRY_MINUTES));
+                let minutes = if matches!(access, Access::Route(_)) { RETRY_MINUTES_ROUTE } else { RETRY_MINUTES };
+                self.lock().retry_after = Some(Local::now() + Days::minutes(minutes));
                 format!("{e:#}")
             }
         };
@@ -313,24 +349,35 @@ impl Engine {
         self.update_history(|h| h.last_error = Some(text));
     }
 
-    fn restic(&self, config: &Config) -> Result<Restic> {
+    fn restic(&self, config: &Config, access: &Access) -> Result<Restic> {
         let exe = self.paths.restic();
         if !exe.is_file() {
             bail!("restic was not found at {}.", exe.display());
         }
+        let (repository, options) = match access {
+            Access::Route(r) => (r.repository_url(&config.settings), r.restic_options(&self.paths)),
+            _ => (config.settings.repository_url(), vec![]),
+        };
         Ok(Restic {
             exe,
-            repository: config.settings.repository_url(),
+            repository,
+            options,
+            remote: matches!(access, Access::Route(_)),
             password: config.repository_password_plain()?,
             cache: self.paths.cache(),
         })
     }
 
-    fn connect(&self, config: &Config) -> Result<(), Failure> {
-        let Some(n) = &config.settings.nas else { return Ok(()) };
+    fn connect(&self, config: &Config, access: &Access) -> Result<(), Failure> {
+        let nas = match access {
+            Access::Direct => config.settings.nas.clone(),
+            Access::Route(r) => r.share(&config.settings),
+            Access::Offline => return Err(Failure::Offline),
+        };
+        let Some(n) = &nas else { return Ok(()) };
         platform::connect_share(n, &config.nas_password_plain()?).map_err(|e| match e {
             ShareError::Login(t) => Failure::Login(t),
-            ShareError::Other(_) if !same_network(n) => Failure::Offline,
+            ShareError::Other(_) if matches!(access, Access::Direct) && !same_network(n) => Failure::Offline,
             ShareError::Other(t) => Failure::Other(anyhow!(t)),
         })
     }
@@ -344,7 +391,7 @@ impl Engine {
         self.lock().space = v;
     }
 
-    fn execute(&self, config: &Config, work: &Work, kind: JobKind) -> Result<(), Failure> {
+    fn execute(&self, config: &Config, access: &Access, work: &Work, kind: JobKind) -> Result<(), Failure> {
         // The old program may still be writing to the same repository
         let mut old = Vec::new();
         if cfg!(windows) && legacy::dir().is_dir() {
@@ -367,11 +414,17 @@ impl Engine {
         self.lock().phase = Phase::Running;
         self.lock().job = Some(Job { kind, started: Local::now(), progress: Progress::default() });
         let _awake = if config.settings.keep_awake { KeepAwake::new() } else { None };
-        self.connect(config)?;
-        self.refresh_space(config);
-        let restic = self.restic(config)?;
+        self.connect(config, access)?;
+        let direct = matches!(access, Access::Direct);
+        if direct {
+            self.refresh_space(config);
+        }
+        if let Access::Route(r) = access {
+            logs::write(&self.paths.logs(), kind, &format!("The NAS is not on this network. Using {}.", r.name));
+        }
+        let restic = self.restic(config, access)?;
         self.open_repository(&restic, kind)?;
-        if kind != JobKind::Restore {
+        if direct && kind != JobKind::Restore {
             let name = std::env::var("COMPUTERNAME").unwrap_or_default();
             if let Err(e) = restore_kit::announce(&config.settings, &name) {
                 logs::write(&self.paths.logs(), kind, &format!("The note for the restore USB was not saved: {e:#}"));
@@ -396,7 +449,7 @@ impl Engine {
             restic::EXIT_NO_REPOSITORY => {}
             _ => return Err(anyhow!(restic::explain(code, &err)).into()),
         }
-        if kind != JobKind::Files || self.lock().history.files_ok.is_some() {
+        if kind != JobKind::Files || r.remote || self.lock().history.files_ok.is_some() {
             // Creating an empty one here would hide that the backups are gone
             return Err(anyhow!("The repository {} is missing.", r.repository).into());
         }
@@ -428,7 +481,7 @@ impl Engine {
     }
 
     fn supervise(&self, r: &Restic, kind: JobKind, a: &[OsString]) -> Result<Outcome, Failure> {
-        let place = self.lock().config.clone();
+        let place = self.lock().config.clone().filter(|_| !r.remote);
         let mut last_space = Instant::now();
         let o = r.run(kind, a, &self.paths.logs(), &self.cancel, |p| {
             if let Some(j) = &mut self.lock().job {
@@ -590,6 +643,7 @@ impl Engine {
             history: s.history.clone(),
             next_run: settings.and_then(|c| next_run(c, &s.history)),
             nas_online: s.nas_online,
+            route: s.config.as_ref().and_then(|c| c.route.as_ref()).map(|r| r.name.clone()),
             storage_free: s.space.map(|v| v.0),
             storage_total: s.space.map(|v| v.1),
             on_ac_power: platform::on_ac_power(),
@@ -612,13 +666,14 @@ impl Engine {
             Request::Log { kind, lines } => Response::Log(logs::tail(&self.paths.logs(), kind, lines.min(5000))),
             Request::Snapshots => {
                 let config = self.lock().config.clone().context("Not configured yet.")?;
-                match self.connect(&config) {
+                let access = reach(&config);
+                match self.connect(&config, &access) {
                     Ok(()) => {}
                     Err(Failure::Login(t)) => bail!("{t}"),
                     Err(Failure::Other(e)) => return Err(e),
                     Err(_) => bail!("The NAS is not on this network."),
                 }
-                Response::Snapshots(self.restic(&config)?.snapshots()?)
+                Response::Snapshots(self.restic(&config, &access)?.snapshots()?)
             }
             Request::BackupNow { kind } => {
                 if kind == JobKind::Restore {
@@ -648,6 +703,14 @@ impl Engine {
             }
             Request::Configure { settings, nas_password, repository_password } => {
                 self.configure(settings, nas_password, repository_password)?;
+                Response::Ok
+            }
+            Request::SetRoute { route } => {
+                self.set_route(route.map(|r| *r))?;
+                Response::Ok
+            }
+            Request::TestRoute => {
+                self.test_route()?;
                 Response::Ok
             }
         })
@@ -695,6 +758,10 @@ impl Engine {
         }
         let moved = !c.settings.repository.is_empty() && c.settings.repository_url() != settings.repository_url();
         c.settings = settings;
+        if moved && c.route.take().is_some() {
+            // It leads to the previous repository
+            Route::uninstall(&self.paths)?;
+        }
         c.save(&self.paths)?;
         self.lock().config = Some(c);
         self.lock().retry_after = None;
@@ -707,6 +774,63 @@ impl Engine {
             }
         });
         self.nudge();
+        Ok(())
+    }
+
+    fn set_route(&self, route: Option<Route>) -> Result<()> {
+        let mut c = self.lock().config.clone().context("Not configured yet.")?;
+        if self.lock().job.is_some() {
+            bail!("A job is running. Wait for it or pause it first.");
+        }
+        match route {
+            Some(mut r) => {
+                if c.settings.nas.is_none() {
+                    bail!("A route needs a NAS in the settings.");
+                }
+                r.install(&self.paths)?;
+                c.route = Some(r);
+            }
+            None => {
+                Route::uninstall(&self.paths)?;
+                c.route = None;
+            }
+        }
+        c.save(&self.paths)?;
+        let mut s = self.lock();
+        s.config = Some(c);
+        s.retry_after = None;
+        drop(s);
+        self.nudge();
+        Ok(())
+    }
+
+    /// Proves that the route opens the repository of the settings and not another one.
+    fn test_route(&self) -> Result<()> {
+        let config = self.lock().config.clone().context("Not configured yet.")?;
+        let route = Box::new(config.route.clone().context("No route is loaded.")?);
+        let id = |a: &Access| -> Result<String> {
+            let (code, out, err) = self.restic(&config, a)?.output(&["cat", "config", "--no-lock"])?;
+            if code != 0 {
+                bail!("{}", restic::explain(code, &err));
+            }
+            let v: serde_json::Value = serde_json::from_slice(&out)?;
+            Ok(v["id"].as_str().context("The repository has no id.")?.into())
+        };
+        match self.connect(&config, &Access::Route(route.clone())) {
+            Err(Failure::Login(t)) => bail!("{t}"),
+            Err(Failure::Other(e)) => return Err(e),
+            _ => {}
+        }
+        let far = id(&Access::Route(route.clone())).with_context(|| format!("Through {}", route.name))?;
+        // Away from home the encryption password alone has to match
+        if config.settings.nas.as_ref().is_some_and(same_network) {
+            if self.connect(&config, &Access::Direct).is_err() {
+                bail!("The NAS did not accept the local connection, so the two could not be compared.");
+            }
+            if id(&Access::Direct)? != far {
+                bail!("{} leads to a different repository. Correct \"repository\" in the file.", route.name);
+            }
+        }
         Ok(())
     }
 

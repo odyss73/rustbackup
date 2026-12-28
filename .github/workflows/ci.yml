@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, vps-route]
     tags: ["v*"]
   pull_request:
 
@@ -54,6 +54,11 @@ jobs:
       - name: Back up and restore through the service
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts\smoke-test.ps1
+
+      - name: Back up through a route when the NAS is elsewhere
+        if: success() || failure()
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts\route-test.ps1
 
       - name: Restore a PC onto a virtual disk
         shell: powershell

@@ -1,0 +1,7 @@
+{
+  "name": "Tailscale",
+  "tailscale": "100.64.0.10",
+  "upload_limit_kib": 0,
+  "system_image": false,
+  "maintenance": false
+}

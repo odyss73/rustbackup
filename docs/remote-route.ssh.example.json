@@ -1,0 +1,22 @@
+{
+  "name": "VPS",
+  "ssh": {
+    "jump": {
+      "host": "vps.example.com",
+      "port": 22,
+      "user": "backup",
+      "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleOnlyExampleOnlyExampleOnlyExampleOnl"
+    },
+    "nas": {
+      "host": "192.0.2.10",
+      "port": 22,
+      "user": "backup",
+      "host_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleOnlyExampleOnlyExampleOnlyExampleOnl"
+    },
+    "repository": "/volume1/Backup/restic",
+    "private_key": "-----BEGIN OPENSSH PRIVATE KEY-----\nREPLACE\n-----END OPENSSH PRIVATE KEY-----\n"
+  },
+  "upload_limit_kib": 0,
+  "system_image": false,
+  "maintenance": false
+}

@@ -286,6 +286,8 @@ impl App {
                 repository: repo.path().to_string_lossy().into_owned(),
                 password,
                 cache: std::env::temp_dir().join(CACHE),
+                options: vec![],
+                remote: false,
             };
             println!("Reading the list of backups ...");
             match restic.snapshots() {

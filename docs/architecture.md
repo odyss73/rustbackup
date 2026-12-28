@@ -31,6 +31,13 @@ run first removes leftover locks, runs `restic repair index`, and then backs up 
 Only the few packs that were being written at that moment (64 MB each) are sent again.
 `an_interrupted_backup_continues` in `crates/core/tests/e2e.rs` measures this.
 
+## Route from other networks
+
+`route.rs` holds an optional second way to the same repository, loaded from a JSON file and described
+in [remote-route.md](remote-route.md). `reach` in `engine.rs` decides before each job: local network,
+route, or wait. Failed jobs on a route are retried every 30 minutes instead of every 5, because servers
+on the internet block addresses that fail often.
+
 ## Rules that protect data
 
 - Retention groups snapshots by host **and tag**. Grouping by host alone would let a system

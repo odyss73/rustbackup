@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use rustbackup_core::config::{Config, Nas, Settings};
 use rustbackup_core::engine::Engine;
 use rustbackup_core::proto::{JobKind, Request, Response};
+use rustbackup_core::route::Route;
 use rustbackup_core::{ipc, legacy, paths::Paths, platform, restore_kit};
 use std::sync::Arc;
 
@@ -30,6 +31,10 @@ rustbackup-service - background backup service
       --source PATH        repeat for each folder or drive
       --nas HOST SHARE USER
       --image              also back up Windows and the programs
+
+  route import FILE        another way to the same NAS repository from other networks,
+                           see docs/remote-route.md (administrator)
+  route test | remove
 
   open-storage             connect this session to the storage with the saved login
                            and print where it is (JSON, administrator)
@@ -80,6 +85,7 @@ fn dispatch(a: &[String]) -> Result<()> {
             _ => bail!("Usage: restore SNAPSHOT FOLDER TARGET"),
         },
         Some("configure") => configure(&a[1..]),
+        Some("route") => route(&a[1..]),
         Some("open-storage") => open_storage(),
         _ => {
             print!("{HELP}");
@@ -115,6 +121,27 @@ fn send(r: Request) -> Result<()> {
         Response::Error(e) => bail!("{e}"),
     }
     Ok(())
+}
+
+fn route(a: &[String]) -> Result<()> {
+    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    match a[..] {
+        ["import", file] => {
+            let text = std::fs::read_to_string(file).with_context(|| format!("Reading {file}"))?;
+            // Windows PowerShell 5.1 starts UTF-8 files with a mark that is not JSON
+            let route: Route =
+                serde_json::from_str(text.trim_start_matches('\u{feff}')).with_context(|| format!("Reading {file}"))?;
+            route.validate()?;
+            send(Request::SetRoute { route: Some(Box::new(route)) })?;
+            println!("Loaded. Testing the connection...");
+            send(Request::TestRoute)?;
+            println!("{file} contains the private key. Delete it or keep it somewhere safe.");
+            Ok(())
+        }
+        ["test"] => send(Request::TestRoute),
+        ["remove"] => send(Request::SetRoute { route: None }),
+        _ => bail!("Usage: route import FILE | test | remove"),
+    }
 }
 
 /// For restore-usb.ps1, which writes to the share but should not handle passwords.

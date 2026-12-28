@@ -1,7 +1,7 @@
 //! Configuration of the service. Secrets are stored encrypted with DPAPI (machine
 //! scope) in a folder that only administrators can read, and never leave the service.
 
-use crate::{paths::Paths, platform};
+use crate::{paths::Paths, platform, route::Route};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -125,6 +125,9 @@ pub struct Config {
     pub settings: Settings,
     pub nas_password: String,
     pub repository_password: String,
+    /// Not part of the settings that clients see. Its key is in a file of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<Route>,
 }
 
 impl Config {
