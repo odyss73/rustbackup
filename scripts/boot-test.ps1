@@ -1,6 +1,7 @@
 #requires -RunAsAdministrator
 # For CI, after usb-test.ps1: starts a virtual PC from the restore stick and rebuilds an
 # empty disk through the network, with typed keys. Screenshots go to the log as base64.
+param([string]$Accel = 'tcg')
 $ErrorActionPreference = 'Stop'
 $root = 'C:\rb-restore-test'
 $ProgressPreference = 'SilentlyContinue'
@@ -11,7 +12,7 @@ Get-ChildItem "$qemu\share\edk2-x86_64*" | ForEach-Object { Write-Host $_.Name $
 # Empty flash: the firmware formats it at the first start
 [IO.File]::WriteAllBytes("$root\vars.fd", [byte[]](,0xFF * 540672))
 
-$options = @('-machine', 'q35', '-accel', 'whpx,kernel-irqchip=off', '-accel', 'tcg,thread=multi', '-cpu', 'qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16', '-smp', '4', '-m', '4096',
+$options = @('-machine', 'q35', '-accel', $(if ($Accel -eq 'whpx') { 'whpx,kernel-irqchip=off' } else { 'tcg,thread=multi,tb-size=1024' }), '-cpu', 'Nehalem', '-smp', '4', '-m', '4096',
     '-drive', "if=pflash,format=raw,readonly=on,file=`"$qemu\share\edk2-x86_64-code.fd`"",
     '-drive', "if=pflash,format=raw,file=$root\vars.fd",
     '-drive', "if=none,id=stick,format=vpc,snapshot=on,file=$root\stick.vhd", '-device', 'qemu-xhci', '-device', 'usb-storage,drive=stick,removable=on,bootindex=0',
