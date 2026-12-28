@@ -1,0 +1,357 @@
+//! Runs restic and turns its JSON output into progress.
+
+use crate::platform::{Group, GroupIo};
+use crate::proto::{JobKind, Progress, Snapshot};
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+/// restic: the snapshot was saved, but some files could not be read.
+pub const EXIT_INCOMPLETE: i32 = 3;
+pub const EXIT_NO_REPOSITORY: i32 = 10;
+pub const EXIT_LOCKED: i32 = 11;
+pub const EXIT_WRONG_PASSWORD: i32 = 12;
+
+/// A stalled job is reported after this long without progress.
+pub const STALL: Duration = Duration::from_secs(300);
+const LOG_EVERY: Duration = Duration::from_secs(300);
+const WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+pub struct Restic {
+    pub exe: PathBuf,
+    pub repository: String,
+    pub password: String,
+    pub cache: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "message_type", rename_all = "snake_case")]
+enum Message {
+    Status {
+        #[serde(default)]
+        percent_done: f64,
+        #[serde(default)]
+        total_files: u64,
+        #[serde(default)]
+        files_done: u64,
+        #[serde(default)]
+        files_restored: u64,
+        #[serde(default)]
+        files_skipped: u64,
+        #[serde(default)]
+        total_bytes: u64,
+        #[serde(default)]
+        bytes_done: u64,
+        #[serde(default)]
+        bytes_restored: u64,
+        #[serde(default)]
+        bytes_skipped: u64,
+        #[serde(default)]
+        current_files: Vec<String>,
+    },
+    Error {
+        #[serde(default)]
+        error: ErrorText,
+        #[serde(default)]
+        item: String,
+    },
+    ExitError {
+        #[serde(default)]
+        message: String,
+    },
+    Summary(serde_json::Value),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ErrorText {
+    message: String,
+}
+
+/// Speed over a sliding window, and how long nothing has moved.
+struct Meter {
+    samples: VecDeque<(Instant, u64)>,
+    last: u64,
+    moved: Instant,
+}
+
+impl Meter {
+    fn new(now: Instant) -> Self {
+        Self { samples: VecDeque::from([(now, 0)]), last: 0, moved: now }
+    }
+    fn add(&mut self, now: Instant, value: u64) {
+        if value != self.last {
+            self.last = value;
+            self.moved = now;
+        }
+        self.samples.push_back((now, value));
+        while self.samples.len() > 2 && now - self.samples[1].0 >= WINDOW {
+            self.samples.pop_front();
+        }
+    }
+    fn rate(&self) -> f64 {
+        let (Some(a), Some(b)) = (self.samples.front(), self.samples.back()) else { return 0.0 };
+        let dt = (b.0 - a.0).as_secs_f64();
+        if dt < 1.0 {
+            0.0
+        } else {
+            b.1.saturating_sub(a.1) as f64 / dt
+        }
+    }
+}
+
+pub struct Outcome {
+    pub code: i32,
+    pub cancelled: bool,
+    pub errors: u64,
+    pub last_error: Option<String>,
+}
+
+enum Event {
+    Out(String),
+    Err(String),
+}
+
+fn forward(r: impl Read + Send + 'static, tx: mpsc::Sender<Event>, wrap: fn(String) -> Event) {
+    std::thread::spawn(move || {
+        let mut r = BufReader::new(r);
+        let mut buf = Vec::new();
+        while matches!(r.read_until(b'\n', &mut buf), Ok(n) if n > 0) {
+            let line = String::from_utf8_lossy(&buf).trim().to_string();
+            buf.clear();
+            if !line.is_empty() && tx.send(wrap(line)).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+impl Restic {
+    fn command(&self) -> Command {
+        let mut c = Command::new(&self.exe);
+        // Nothing from the environment of the service may redirect restic
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().to_ascii_uppercase().starts_with("RESTIC_") {
+                c.env_remove(k);
+            }
+        }
+        c.env("RESTIC_REPOSITORY", &self.repository)
+            .env("RESTIC_PASSWORD", &self.password)
+            .env("RESTIC_CACHE_DIR", &self.cache)
+            .env("RESTIC_PACK_SIZE", "64")
+            .env("RESTIC_PROGRESS_FPS", "1")
+            .stdin(Stdio::null());
+        crate::platform::prepare(&mut c);
+        c
+    }
+
+    /// Short commands: returns the exit code, stdout and stderr.
+    pub fn output(&self, args: &[&str]) -> Result<(i32, Vec<u8>, String)> {
+        let o = self.command().args(args).output().with_context(|| format!("Starting {}", self.exe.display()))?;
+        Ok((o.status.code().unwrap_or(-1), o.stdout, String::from_utf8_lossy(&o.stderr).trim().to_string()))
+    }
+
+    pub fn snapshots(&self) -> Result<Vec<Snapshot>> {
+        let (code, out, err) = self.output(&["snapshots", "--json", "--no-lock"])?;
+        if code != 0 {
+            bail!("{}", explain(code, &err));
+        }
+        // An empty repository answers "null" in some versions
+        Ok(serde_json::from_slice::<Option<Vec<Snapshot>>>(&out)?.unwrap_or_default())
+    }
+
+    /// Runs a long command, reporting progress until it ends or `cancel` is set.
+    pub fn run(
+        &self,
+        kind: JobKind,
+        args: &[OsString],
+        logs: &Path,
+        cancel: &AtomicBool,
+        mut report: impl FnMut(&Progress),
+    ) -> Result<Outcome> {
+        let log = |t: &str| crate::logs::write(logs, kind, t);
+        let mut child = self
+            .command()
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("Starting {}", self.exe.display()))?;
+        // From here on, dropping the group ends restic and everything it started
+        let group = match Group::new(&child) {
+            Ok(g) => g,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        forward(child.stdout.take().unwrap(), tx.clone(), Event::Out);
+        forward(child.stderr.take().unwrap(), tx, Event::Err);
+
+        let start = Instant::now();
+        let mut p = Progress { disk_priority: group.disk_priority(&child), ..Default::default() };
+        let (mut bytes, mut io) = (Meter::new(start), Meter::new(start));
+        let (mut next_tick, mut next_log) = (start, start + LOG_EVERY);
+        let (mut cancelled, mut stalled) = (false, false);
+        let mut last_error = None;
+
+        loop {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(Event::Out(line)) => match serde_json::from_str::<Message>(&line) {
+                    Ok(m) => apply(m, &mut p, &mut last_error, &log),
+                    Err(_) => log(&line),
+                },
+                Ok(Event::Err(line)) => match serde_json::from_str::<Message>(&line) {
+                    Ok(m) => apply(m, &mut p, &mut last_error, &log),
+                    Err(_) => {
+                        log(&line);
+                        last_error = Some(line);
+                    }
+                },
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if cancel.load(Ordering::Relaxed) && !cancelled {
+                cancelled = true;
+                log("Stopping on request. It continues later from what is already stored.");
+                group.kill(&mut child);
+            }
+            let now = Instant::now();
+            if now < next_tick {
+                continue;
+            }
+            next_tick = now + Duration::from_secs(1);
+            bytes.add(now, p.bytes_done);
+            if let Some(GroupIo { read, .. }) = group.io() {
+                p.io_read = Some(read);
+                io.add(now, read);
+                p.io_read_per_second = io.rate();
+            }
+            p.bytes_per_second = bytes.rate();
+            let left = p.bytes_total.saturating_sub(p.bytes_done);
+            p.eta_seconds =
+                (p.bytes_total > 0 && p.bytes_per_second > 1.0).then(|| (left as f64 / p.bytes_per_second) as u64);
+            let idle = now - bytes.moved.max(io.moved);
+            p.idle_seconds = idle.as_secs();
+            if idle >= STALL && !stalled {
+                log("WARNING: no progress for 5 minutes. The disk or the NAS is not answering.");
+            }
+            stalled = idle >= STALL;
+            if now >= next_log {
+                next_log = now + LOG_EVERY;
+                log(&summary_line(&p));
+            }
+            report(&p);
+        }
+        let status = child.wait()?;
+        report(&p);
+        Ok(Outcome { code: status.code().unwrap_or(-1), cancelled, errors: p.errors, last_error })
+    }
+}
+
+fn apply(m: Message, p: &mut Progress, last_error: &mut Option<String>, log: &impl Fn(&str)) {
+    match m {
+        Message::Status {
+            percent_done,
+            total_files,
+            files_done,
+            files_restored,
+            files_skipped,
+            total_bytes,
+            bytes_done,
+            bytes_restored,
+            bytes_skipped,
+            current_files,
+        } => {
+            p.percent = (total_bytes > 0).then_some((percent_done * 100.0).clamp(0.0, 100.0));
+            p.files_total = total_files;
+            p.files_done = files_done + files_restored + files_skipped;
+            p.bytes_total = total_bytes;
+            p.bytes_done = bytes_done + bytes_restored + bytes_skipped;
+            p.current = current_files;
+        }
+        Message::Error { error, item } => {
+            p.errors += 1;
+            let text = format!("{item}: {}", error.message);
+            log(&format!("ERROR {text}"));
+            *last_error = Some(text);
+        }
+        Message::ExitError { message } => {
+            log(&message);
+            *last_error = Some(message);
+        }
+        Message::Summary(v) => log(&format!("Summary {v}")),
+        Message::Other => {}
+    }
+}
+
+fn summary_line(p: &Progress) -> String {
+    let gb = |b: u64| b as f64 / 1e9;
+    match p.percent {
+        Some(pc) => format!(
+            "{pc:.2}%  {} of {} files  {:.1} of {:.1} GB  {:.1} MB/s  {} errors",
+            p.files_done,
+            p.files_total,
+            gb(p.bytes_done),
+            gb(p.bytes_total),
+            p.bytes_per_second / 1e6,
+            p.errors
+        ),
+        None => format!("read {:.1} GB  {:.1} MB/s", gb(p.io_read.unwrap_or(0)), p.io_read_per_second / 1e6),
+    }
+}
+
+pub fn explain(code: i32, err: &str) -> String {
+    match code {
+        EXIT_NO_REPOSITORY => "There is no repository at this location.".into(),
+        EXIT_LOCKED => "The repository is locked by another program.".into(),
+        EXIT_WRONG_PASSWORD => "The encryption password is wrong.".into(),
+        _ => format!("restic failed with code {code}: {}", err.lines().last().unwrap_or("no details")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meter_measures_the_window_and_the_stall() {
+        let t = Instant::now();
+        let mut m = Meter::new(t);
+        for s in 1..=120 {
+            m.add(t + Duration::from_secs(s), s.min(100) * 1000);
+        }
+        // 60 s window: from 60 000 to 100 000
+        assert!((m.rate() - 666.6).abs() < 20.0, "{}", m.rate());
+        assert_eq!(m.moved, t + Duration::from_secs(100));
+    }
+
+    #[test]
+    fn unknown_messages_are_ignored() {
+        assert!(matches!(serde_json::from_str(r#"{"message_type":"new","x":1}"#).unwrap(), Message::Other));
+    }
+
+    #[test]
+    fn progress_and_errors_are_read() {
+        let mut p = Progress::default();
+        let mut e = None;
+        let line = r#"{"message_type":"status","percent_done":0.25,"total_files":8,"files_done":2,"total_bytes":400,"bytes_done":100,"current_files":["/a"]}"#;
+        apply(serde_json::from_str(line).unwrap(), &mut p, &mut e, &|_| {});
+        assert_eq!((p.percent, p.files_done, p.bytes_done), (Some(25.0), 2, 100));
+        let line = r#"{"message_type":"error","error":{"message":"denied"},"during":"archival","item":"/b"}"#;
+        apply(serde_json::from_str(line).unwrap(), &mut p, &mut e, &|_| {});
+        assert_eq!((p.errors, e.as_deref()), (1, Some("/b: denied")));
+    }
+}

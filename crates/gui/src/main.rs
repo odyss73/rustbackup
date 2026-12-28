@@ -1,0 +1,833 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod client;
+mod demo;
+mod os;
+
+use chrono::{DateTime, Local, TimeZone};
+use client::{Client, Event};
+use eframe::egui::{self, Align, Color32, Layout, RichText, TextEdit};
+use rustbackup_core::config::{Nas, Settings};
+use rustbackup_core::proto::*;
+
+const ACCENT: Color32 = Color32::from_rgb(226, 113, 52);
+const GOOD: Color32 = Color32::from_rgb(92, 178, 112);
+const WARN: Color32 = Color32::from_rgb(222, 165, 60);
+const BAD: Color32 = Color32::from_rgb(222, 92, 84);
+
+fn main() -> eframe::Result {
+    let demo = std::env::args().any(|a| a == "--demo");
+    let title = if demo { "rustbackup (demo data)" } else { "rustbackup" };
+    let mut viewport =
+        egui::ViewportBuilder::default().with_inner_size([980.0, 680.0]).with_min_inner_size([760.0, 520.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    eframe::run_native(title, options, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, demo)))))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Overview,
+    Backups,
+    Settings,
+    Log,
+}
+
+/// Texts are written next to their use as (English, Greek).
+#[derive(Clone, Copy)]
+struct Lang(bool);
+impl Lang {
+    fn t(self, en: &'static str, el: &'static str) -> &'static str {
+        if self.0 {
+            el
+        } else {
+            en
+        }
+    }
+}
+
+#[derive(Default)]
+struct Form {
+    s: Settings,
+    use_nas: bool,
+    host: String,
+    share: String,
+    user: String,
+    mac: String,
+    nas_password: String,
+    repo_password: String,
+    repo_password2: String,
+    sources: String,
+    excludes: String,
+    loaded: bool,
+}
+
+impl Form {
+    fn load(&mut self, s: Settings) {
+        let n = s.nas.clone().unwrap_or_default();
+        *self = Self {
+            use_nas: s.nas.is_some(),
+            host: n.host,
+            share: n.share,
+            user: n.user,
+            mac: n.mac.unwrap_or_default(),
+            sources: s.sources.join("\n"),
+            excludes: s.excludes.join("\n"),
+            s,
+            loaded: true,
+            ..Default::default()
+        };
+    }
+    fn settings(&self) -> Settings {
+        let lines = |t: &str| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+        let text = |t: &str| t.trim().to_string();
+        Settings {
+            repository: text(&self.s.repository),
+            nas: self.use_nas.then(|| Nas {
+                host: text(&self.host),
+                share: text(&self.share),
+                user: text(&self.user),
+                mac: Some(text(&self.mac)).filter(|m| !m.is_empty()),
+            }),
+            sources: lines(&self.sources),
+            excludes: lines(&self.excludes),
+            ..self.s.clone()
+        }
+    }
+}
+
+struct App {
+    client: Client,
+    lang: Lang,
+    page: Page,
+    status: Option<Result<Box<Status>, String>>,
+    drives: Vec<Drive>,
+    snapshots: Option<Vec<Snapshot>>,
+    selected: Option<String>,
+    folder: String,
+    target: String,
+    log: Vec<String>,
+    log_kind: JobKind,
+    form: Form,
+    notice: Option<(Color32, String)>,
+    needs_admin: bool,
+    awake: bool,
+    was_running: bool,
+}
+
+impl App {
+    fn new(ctx: &egui::Context, demo: bool) -> Self {
+        ctx.set_theme(egui::Theme::Dark);
+        ctx.style_mut(|s| {
+            s.spacing.item_spacing = egui::vec2(8.0, 8.0);
+            s.spacing.button_padding = egui::vec2(12.0, 6.0);
+            s.visuals.selection.bg_fill = Color32::from_rgb(140, 70, 32);
+            s.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(208);
+            s.visuals.panel_fill = Color32::from_rgb(24, 28, 34);
+            for (style, size) in [
+                (egui::TextStyle::Body, 14.5),
+                (egui::TextStyle::Button, 14.5),
+                (egui::TextStyle::Heading, 22.0),
+                (egui::TextStyle::Small, 12.0),
+            ] {
+                s.text_styles.insert(style, egui::FontId::proportional(size));
+            }
+        });
+        let greek = sys_locale::get_locale().is_some_and(|l| l.starts_with("el"));
+        let client = Client::new(ctx.clone(), demo);
+        client.send(Request::Settings);
+        client.send(Request::Drives);
+        Self {
+            client,
+            lang: Lang(greek),
+            page: Page::Overview,
+            status: None,
+            drives: vec![],
+            snapshots: None,
+            selected: None,
+            folder: String::new(),
+            target: String::new(),
+            log: vec![],
+            log_kind: JobKind::Files,
+            form: Form::default(),
+            notice: None,
+            needs_admin: false,
+            awake: false,
+            was_running: false,
+        }
+    }
+
+    fn events(&mut self) {
+        while let Ok(e) = self.client.rx.try_recv() {
+            match e {
+                Event::Status(s) => {
+                    let back = matches!(self.status, Some(Err(_))) && s.is_ok();
+                    let running = s.as_ref().is_ok_and(|s| s.job.is_some());
+                    let want = s.as_ref().is_ok_and(|s| s.keep_display_on) && running;
+                    if want != self.awake {
+                        self.awake = want;
+                        os::keep_display_on(want);
+                    }
+                    if self.was_running && !running && self.snapshots.is_some() {
+                        self.client.send(Request::Snapshots);
+                    }
+                    self.was_running = running;
+                    self.status = Some(s);
+                    if back {
+                        self.client.send(Request::Settings);
+                        self.client.send(Request::Drives);
+                    }
+                }
+                Event::Failed(e) => self.notice = Some((BAD, e)),
+                Event::Reply(r) => match r {
+                    Response::Settings(s) => {
+                        if s.is_none() {
+                            self.page = Page::Settings;
+                        }
+                        self.form.load(s.map(|s| *s).unwrap_or_default());
+                    }
+                    Response::Drives(d) => self.drives = d,
+                    Response::Snapshots(mut s) => {
+                        s.sort_by_key(|s| std::cmp::Reverse(s.time));
+                        self.snapshots = Some(s);
+                    }
+                    Response::Log(l) => self.log = l,
+                    Response::NeedsAdmin => self.needs_admin = true,
+                    Response::Error(e) => self.notice = Some((BAD, e)),
+                    Response::Ok => {
+                        self.notice = Some((GOOD, self.lang.t("Done.", "Έγινε.").into()));
+                        self.form.nas_password.clear();
+                        self.form.repo_password.clear();
+                        self.form.repo_password2.clear();
+                        self.client.send(Request::Drives);
+                    }
+                    Response::Status(_) => {}
+                },
+            }
+        }
+    }
+
+    fn go(&mut self, p: Page) {
+        self.page = p;
+        self.notice = None;
+        match p {
+            Page::Overview => self.client.send(Request::Drives),
+            Page::Backups if self.snapshots.is_none() => self.client.send(Request::Snapshots),
+            Page::Log => self.client.send(Request::Log { kind: self.log_kind, lines: 500 }),
+            _ => {}
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        ui.add_space(14.0);
+        ui.label(RichText::new("rustbackup").size(20.0).strong().color(ACCENT));
+        ui.add_space(14.0);
+        for (p, text) in [
+            (Page::Overview, l.t("Overview", "Επισκόπηση")),
+            (Page::Backups, l.t("Backups and restore", "Backup και επαναφορά")),
+            (Page::Settings, l.t("Settings", "Ρυθμίσεις")),
+            (Page::Log, l.t("Log", "Ιστορικό")),
+        ] {
+            if ui.add_sized([ui.available_width(), 34.0], egui::Button::selectable(self.page == p, text)).clicked() {
+                self.go(p);
+            }
+        }
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui) {
+        if let Some(Ok(s)) = &self.status {
+            ui.label(RichText::new(format!("v{}", s.version)).small().weak());
+        }
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.lang.0, false, "English");
+            ui.selectable_value(&mut self.lang.0, true, "Ελληνικά");
+        });
+        ui.add_space(8.0);
+    }
+
+    fn overview(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        ui.heading(l.t("Overview", "Επισκόπηση"));
+        let s = match &self.status {
+            Some(Ok(s)) => s.clone(),
+            Some(Err(e)) => {
+                card(ui, |ui| {
+                    ui.label(
+                        RichText::new(l.t("The service is not running", "Το service δεν τρέχει")).size(18.0).color(BAD),
+                    );
+                    ui.label(e);
+                });
+                return;
+            }
+            None => {
+                ui.spinner();
+                return;
+            }
+        };
+        card(ui, |ui| self.now(ui, &s));
+        ui.columns(2, |c| {
+            card(&mut c[0], |ui| {
+                ui.strong(l.t("Last completed", "Τελευταία ολοκλήρωση"));
+                let mut row = |name: &str, t: Option<DateTime<Local>>| {
+                    ui.horizontal(|ui| {
+                        ui.label(name);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| match t {
+                            Some(t) => ui.label(when(l, t)),
+                            None => ui.colored_label(WARN, l.t("never", "ποτέ")),
+                        });
+                    });
+                };
+                row(l.t("Files", "Αρχεία"), s.history.files_ok);
+                if self.form.s.system_image {
+                    row(l.t("Windows and programs", "Windows και προγράμματα"), s.history.image_ok);
+                }
+                row(l.t("Integrity check", "Έλεγχος ακεραιότητας"), s.history.maintenance_ok);
+                if s.history.last_warnings > 0 {
+                    let t = l.t("Files that could not be read:", "Αρχεία που δεν διαβάστηκαν:");
+                    ui.colored_label(WARN, format!("{t} {}", s.history.last_warnings));
+                }
+            });
+            card(&mut c[1], |ui| {
+                ui.strong(l.t("Storage", "Αποθήκευση"));
+                match s.nas_online {
+                    Some(true) => drop(ui.colored_label(GOOD, l.t("NAS on this network", "Το NAS είναι στο δίκτυο"))),
+                    Some(false) => {
+                        drop(ui.colored_label(WARN, l.t("NAS not on this network", "Το NAS δεν είναι στο δίκτυο")))
+                    }
+                    None => {}
+                }
+                if let (Some(free), Some(total)) = (s.storage_free, s.storage_total) {
+                    usage(ui, l, free, total);
+                }
+                if s.on_ac_power == Some(false) {
+                    let t = l.t(
+                        "On battery: Windows may slow the backup.",
+                        "Σε μπαταρία: τα Windows ίσως επιβραδύνουν το backup.",
+                    );
+                    ui.colored_label(WARN, t);
+                }
+            });
+        });
+        card(ui, |ui| {
+            ui.strong(l.t("Drives of this PC", "Δίσκοι του υπολογιστή"));
+            egui::Grid::new("drives").num_columns(4).spacing([24.0, 8.0]).striped(true).show(ui, |ui| {
+                for d in &self.drives {
+                    ui.label(RichText::new(&d.root).strong());
+                    if d.file_system.is_empty() {
+                        ui.label(l.t("Windows cannot read it", "Δεν το διαβάζουν τα Windows"));
+                        ui.weak("-");
+                    } else {
+                        ui.label(if d.label.is_empty() {
+                            d.file_system.clone()
+                        } else {
+                            format!("{} ({})", d.label, d.file_system)
+                        });
+                        ui.label(format!("{} / {}", size(d.total - d.free.min(d.total)), size(d.total)));
+                    }
+                    if d.file_system.is_empty() && !d.included {
+                        ui.colored_label(WARN, l.t("not backed up", "όχι στο backup"));
+                    } else if d.included {
+                        ui.colored_label(GOOD, l.t("backed up", "στο backup"));
+                    } else {
+                        ui.colored_label(WARN, l.t("not backed up as a whole", "όχι ολόκληρος στο backup"));
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+    }
+
+    fn now(&mut self, ui: &mut egui::Ui, s: &Status) {
+        let l = self.lang;
+        let (color, text) = phase(l, s);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(text).size(18.0).strong().color(color));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let busy = s.job.is_some();
+                if s.phase == Phase::NeedsSetup {
+                    if ui.button(l.t("Set up", "Ρύθμιση")).clicked() {
+                        self.go(Page::Settings);
+                    }
+                } else if s.history.paused {
+                    if ui.button(l.t("Resume", "Συνέχεια")).clicked() {
+                        self.client.send(Request::Resume);
+                    }
+                } else if busy {
+                    let b = ui.button(l.t("Pause", "Παύση"));
+                    if b.on_hover_text(l.t(
+                        "It continues later from what is already stored.",
+                        "Συνεχίζει αργότερα από όσα έχουν αποθηκευτεί.",
+                    ))
+                    .clicked()
+                    {
+                        self.client.send(Request::Pause);
+                    }
+                } else {
+                    if self.form.s.system_image
+                        && ui.button(l.t("Back up Windows now", "Backup Windows τώρα")).clicked()
+                    {
+                        self.client.send(Request::BackupNow { kind: JobKind::Image });
+                    }
+                    if ui.button(l.t("Back up files now", "Backup αρχείων τώρα")).clicked() {
+                        self.client.send(Request::BackupNow { kind: JobKind::Files });
+                    }
+                }
+            });
+        });
+        if let Some(j) = &s.job {
+            let p = &j.progress;
+            let bar = match p.percent {
+                Some(v) => egui::ProgressBar::new(v as f32 / 100.0).text(format!("{v:.1}%")),
+                None => egui::ProgressBar::new(0.0).animate(true),
+            };
+            ui.add(bar.desired_height(22.0).fill(ACCENT));
+            egui::Grid::new("job").num_columns(4).spacing([18.0, 6.0]).show(ui, |ui| {
+                let mut cell = |k: &str, v: String| {
+                    ui.weak(k);
+                    ui.label(v);
+                };
+                if p.bytes_total > 0 {
+                    cell(l.t("Data", "Δεδομένα"), format!("{} / {}", size(p.bytes_done), size(p.bytes_total)));
+                    cell(l.t("Files", "Αρχεία"), format!("{} / {}", count(p.files_done), count(p.files_total)));
+                    ui.end_row();
+                }
+                let mut cell = |k: &str, v: String| {
+                    ui.weak(k);
+                    ui.label(v);
+                };
+                cell(l.t("Speed", "Ταχύτητα"), format!("{}/s", size(p.bytes_per_second as u64)));
+                cell(l.t("Time left", "Απομένουν"), p.eta_seconds.map_or("-".into(), |s| duration(l, s)));
+                ui.end_row();
+                let mut cell = |k: &str, v: String| {
+                    ui.weak(k);
+                    ui.label(v);
+                };
+                cell(l.t("Started", "Έναρξη"), when(l, j.started));
+                cell(l.t("Errors", "Σφάλματα"), p.errors.to_string());
+                ui.end_row();
+                if let Some(r) = p.io_read {
+                    ui.weak(l.t("Read", "Ανάγνωση"));
+                    ui.label(format!("{} ({}/s)", size(r), size(p.io_read_per_second as u64)));
+                    if let Some(d) = p.disk_priority {
+                        ui.weak(l.t("Disk priority", "Προτεραιότητα δίσκου"));
+                        let normal = d >= 2;
+                        ui.colored_label(
+                            if normal { GOOD } else { WARN },
+                            if normal { l.t("normal", "κανονική") } else { l.t("low", "χαμηλή") },
+                        );
+                    }
+                    ui.end_row();
+                }
+            });
+            if j.kind == JobKind::Image && p.bytes_done == 0 {
+                ui.weak(l.t(
+                    "Reading everything once before sending. 0 bytes is normal at this stage.",
+                    "Διαβάζει πρώτα τα πάντα μία φορά πριν στείλει. Τα 0 bytes είναι φυσιολογικά σε αυτή τη φάση.",
+                ));
+            }
+            if p.idle_seconds >= 300 {
+                let t = l.t("No progress for", "Καμία πρόοδος εδώ και");
+                ui.colored_label(BAD, format!("{t} {}", duration(l, p.idle_seconds)));
+            }
+            for f in p.current.iter().take(2) {
+                ui.add(egui::Label::new(RichText::new(f).small().weak()).truncate());
+            }
+        } else if let (Phase::Idle, Some(t)) = (s.phase, s.next_run) {
+            ui.weak(format!("{} {}", l.t("Next backup:", "Επόμενο backup:"), when(l, t)));
+        }
+        if let Some(e) = &s.history.last_error {
+            ui.colored_label(BAD, format!("{} {e}", l.t("Last error:", "Τελευταίο σφάλμα:")));
+        }
+    }
+
+    fn backups(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        ui.horizontal(|ui| {
+            ui.heading(l.t("Backups and restore", "Backup και επαναφορά"));
+            if ui.button(l.t("Refresh", "Ανανέωση")).clicked() {
+                self.client.send(Request::Snapshots);
+            }
+        });
+        let Some(list) = &self.snapshots else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(l.t("Reading the list from the repository", "Ανάγνωση της λίστας από το repository"));
+            });
+            return;
+        };
+        card(ui, |ui| {
+            if list.is_empty() {
+                ui.label(l.t("No completed backup yet.", "Κανένα ολοκληρωμένο backup ακόμα."));
+            }
+            egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+                egui::Grid::new("snaps").num_columns(5).spacing([22.0, 6.0]).striped(true).show(ui, |ui| {
+                    for h in [
+                        l.t("Date", "Ημερομηνία"),
+                        l.t("Content", "Περιεχόμενο"),
+                        l.t("Size", "Μέγεθος"),
+                        l.t("New data", "Νέα δεδομένα"),
+                        l.t("Computer", "Υπολογιστής"),
+                    ] {
+                        ui.weak(h);
+                    }
+                    ui.end_row();
+                    for s in list {
+                        let image = s.tags.iter().any(|t| t == "system");
+                        let on = self.selected.as_ref() == Some(&s.id);
+                        let date = s.time.with_timezone(&Local).format("%d/%m/%Y %H:%M").to_string();
+                        if ui.add_enabled(!image, egui::Button::selectable(on, date)).clicked() {
+                            self.selected = Some(s.id.clone());
+                        }
+                        ui.label(if image {
+                            l.t("Windows and programs", "Windows και προγράμματα").into()
+                        } else {
+                            s.paths.join("  ")
+                        });
+                        let sum = s.summary.clone().unwrap_or_default();
+                        ui.label(size(sum.total_bytes_processed));
+                        ui.label(size(sum.data_added));
+                        ui.label(&s.hostname);
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+        card(ui, |ui| {
+            ui.strong(l.t("Restore a folder", "Επαναφορά φακέλου"));
+            ui.weak(l.t(
+                "Choose a backup above. Files go to a new or empty folder, never over existing ones.",
+                "Διάλεξε backup από πάνω. Τα αρχεία πάνε σε νέο ή άδειο φάκελο, ποτέ πάνω σε υπάρχοντα.",
+            ));
+            field(
+                ui,
+                l.t("Folder to restore", "Φάκελος προς επαναφορά"),
+                &mut self.folder,
+                r"C:\Users\name\Documents",
+                false,
+            );
+            field(ui, l.t("Restore into", "Επαναφορά στο"), &mut self.target, r"C:\Restore", false);
+            let ready = self.selected.is_some() && !self.folder.trim().is_empty() && !self.target.trim().is_empty();
+            if ui.add_enabled(ready, egui::Button::new(l.t("Restore", "Επαναφορά"))).clicked() {
+                self.client.send(Request::Restore {
+                    snapshot: self.selected.clone().unwrap_or_default(),
+                    folder: self.folder.trim().into(),
+                    target: self.target.trim().into(),
+                });
+            }
+        });
+    }
+
+    fn settings(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        ui.heading(l.t("Settings", "Ρυθμίσεις"));
+        if !self.form.loaded {
+            ui.spinner();
+            return;
+        }
+        let keep = l.t("unchanged when empty", "κενό = δεν αλλάζει");
+        let f = &mut self.form;
+        card(ui, |ui| {
+            ui.strong(l.t("Where backups are stored", "Πού αποθηκεύονται"));
+            ui.checkbox(&mut f.use_nas, l.t("On a NAS (Windows share)", "Σε NAS (Windows share)"));
+            if f.use_nas {
+                field(ui, l.t("NAS address", "Διεύθυνση NAS"), &mut f.host, "192.0.2.10", false);
+                field(ui, "Share", &mut f.share, "Backup", false);
+                field(ui, l.t("User", "Χρήστης"), &mut f.user, "backup", false);
+                field(ui, l.t("NAS password", "Κωδικός NAS"), &mut f.nas_password, keep, true);
+                field(
+                    ui,
+                    l.t("Hardware address (MAC)", "Διεύθυνση MAC"),
+                    &mut f.mac,
+                    l.t("optional", "προαιρετικό"),
+                    false,
+                );
+            }
+            let name = if f.use_nas {
+                l.t("Folder inside the share", "Φάκελος μέσα στο share")
+            } else {
+                l.t("Folder", "Φάκελος")
+            };
+            field(ui, name, &mut f.s.repository, "restic", false);
+            field(ui, l.t("Encryption password", "Κωδικός κρυπτογράφησης"), &mut f.repo_password, keep, true);
+            if !f.repo_password.is_empty() {
+                field(
+                    ui,
+                    l.t("Encryption password again", "Ξανά ο κωδικός κρυπτογράφησης"),
+                    &mut f.repo_password2,
+                    "",
+                    true,
+                );
+                ui.colored_label(WARN, l.t(
+                    "If this password is lost, the backups can never be opened. Keep it outside this PC.",
+                    "Αν χαθεί αυτός ο κωδικός, τα backup δεν ανοίγουν ποτέ. Φύλαξέ τον και έξω από αυτόν τον υπολογιστή.",
+                ));
+            }
+        });
+        card(ui, |ui| {
+            ui.strong(l.t("What is backed up", "Τι μπαίνει στο backup"));
+            ui.columns(2, |c| {
+                c[0].label(l.t("Drives and folders, one per line", "Δίσκοι και φάκελοι, ένας ανά γραμμή"));
+                c[0].add(
+                    TextEdit::multiline(&mut f.sources).desired_rows(6).desired_width(f32::INFINITY).code_editor(),
+                );
+                c[1].label(l.t("Exclusions (restic syntax)", "Εξαιρέσεις (σύνταξη restic)"));
+                egui::ScrollArea::vertical().id_salt("ex").max_height(130.0).show(&mut c[1], |ui| {
+                    ui.add(
+                        TextEdit::multiline(&mut f.excludes).desired_rows(6).desired_width(f32::INFINITY).code_editor(),
+                    );
+                });
+            });
+            ui.checkbox(
+                &mut f.s.system_image,
+                l.t(
+                    "Also Windows and the programs (system image)",
+                    "Και τα Windows με τα προγράμματα (εικόνα συστήματος)",
+                ),
+            );
+        });
+        card(ui, |ui| {
+            ui.strong(l.t("When", "Πότε"));
+            let mut number = |text: &str, v: &mut u32, min| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(v).range(min..=1000));
+                    ui.label(text);
+                });
+            };
+            number(l.t("hours between file backups", "ώρες ανάμεσα στα backup αρχείων"), &mut f.s.interval_hours, 1);
+            if f.s.system_image {
+                number(
+                    l.t("days between system images", "μέρες ανάμεσα στις εικόνες συστήματος"),
+                    &mut f.s.system_image_days,
+                    1,
+                );
+            }
+            number(l.t("daily backups to keep", "ημερήσια backup που κρατάμε"), &mut f.s.retention.daily, 0);
+            number(l.t("weekly backups to keep", "εβδομαδιαία backup που κρατάμε"), &mut f.s.retention.weekly, 0);
+            number(l.t("monthly backups to keep", "μηνιαία backup που κρατάμε"), &mut f.s.retention.monthly, 0);
+            ui.checkbox(
+                &mut f.s.keep_awake,
+                l.t("Ask Windows not to sleep during a backup", "Να μην κοιμάται ο υπολογιστής στο backup"),
+            );
+            ui.checkbox(
+                &mut f.s.keep_display_on,
+                l.t(
+                    "Keep the display on during a backup, while this window is open",
+                    "Να μένει αναμμένη η οθόνη στο backup, όσο είναι ανοιχτό αυτό το παράθυρο",
+                ),
+            );
+        });
+        if ui
+            .add(egui::Button::new(RichText::new(l.t("Save", "Αποθήκευση")).strong()).min_size([140.0, 34.0].into()))
+            .clicked()
+        {
+            if f.repo_password != f.repo_password2 {
+                let t = l.t("The two encryption passwords are different.", "Οι δύο κωδικοί κρυπτογράφησης διαφέρουν.");
+                self.notice = Some((BAD, t.into()));
+            } else {
+                let some = |t: &str| (!t.is_empty()).then(|| t.to_string());
+                self.client.send(Request::Configure {
+                    settings: f.settings(),
+                    nas_password: some(&f.nas_password),
+                    repository_password: some(&f.repo_password),
+                });
+            }
+        }
+    }
+
+    fn log_page(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        ui.heading(l.t("Log", "Ιστορικό"));
+        ui.horizontal(|ui| {
+            let before = self.log_kind;
+            for (k, t) in [
+                (JobKind::Files, l.t("Files", "Αρχεία")),
+                (JobKind::Image, l.t("Windows and programs", "Windows και προγράμματα")),
+                (JobKind::Maintenance, l.t("Maintenance", "Συντήρηση")),
+                (JobKind::Restore, l.t("Restore", "Επαναφορά")),
+            ] {
+                ui.selectable_value(&mut self.log_kind, k, t);
+            }
+            if ui.button(l.t("Refresh", "Ανανέωση")).clicked() || before != self.log_kind {
+                self.log.clear();
+                self.client.send(Request::Log { kind: self.log_kind, lines: 500 });
+            }
+        });
+        card(ui, |ui| {
+            egui::ScrollArea::both().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
+                if self.log.is_empty() {
+                    ui.weak(l.t("Nothing yet.", "Τίποτα ακόμα."));
+                }
+                for line in &self.log {
+                    let color = if line.contains("ERROR") || line.contains("FAILED") {
+                        BAD
+                    } else if line.contains("WARNING") {
+                        WARN
+                    } else {
+                        ui.visuals().text_color()
+                    };
+                    ui.add(egui::Label::new(RichText::new(line).monospace().size(12.5).color(color)).extend());
+                }
+            });
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.events();
+        egui::SidePanel::left("nav").exact_width(190.0).resizable(false).show(ctx, |ui| {
+            egui::TopBottomPanel::bottom("foot").show_separator_line(false).show_inside(ui, |ui| self.footer(ui));
+            self.sidebar(ui);
+        });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(6.0);
+            if self.needs_admin {
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(
+                            WARN,
+                            self.lang.t("This needs administrator rights.", "Αυτό θέλει δικαιώματα διαχειριστή."),
+                        );
+                        if ui.button(self.lang.t("Restart as administrator", "Επανεκκίνηση ως διαχειριστής")).clicked()
+                            && os::restart_as_admin()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                });
+            }
+            if let Some((c, t)) = &self.notice {
+                ui.colored_label(*c, t);
+            }
+            if self.page == Page::Log {
+                self.log_page(ui);
+                return;
+            }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.page {
+                Page::Overview => self.overview(ui),
+                Page::Backups => self.backups(ui),
+                Page::Settings => self.settings(ui),
+                Page::Log => {}
+            });
+        });
+    }
+}
+
+// ---------- pieces ----------
+
+fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new().fill(Color32::from_rgb(33, 38, 46)).corner_radius(8.0).inner_margin(14.0).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        content(ui);
+    });
+}
+
+fn field(ui: &mut egui::Ui, name: &str, value: &mut String, hint: &str, secret: bool) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout([230.0, 24.0].into(), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_width(230.0);
+            ui.label(name);
+        });
+        ui.add(TextEdit::singleline(value).hint_text(hint).password(secret).desired_width(340.0));
+    });
+}
+
+fn usage(ui: &mut egui::Ui, l: Lang, free: u64, total: u64) {
+    let used = total.saturating_sub(free) as f32 / total.max(1) as f32;
+    ui.add(egui::ProgressBar::new(used).desired_height(10.0).fill(if used > 0.9 { BAD } else { GOOD }));
+    ui.label(format!("{} {} {}", size(free), l.t("free of", "ελεύθερα από"), size(total)));
+}
+
+fn phase(l: Lang, s: &Status) -> (Color32, &'static str) {
+    match s.phase {
+        Phase::NeedsSetup => (WARN, l.t("Not set up yet", "Δεν έχει ρυθμιστεί ακόμα")),
+        Phase::Idle if s.history.last_error.is_some() => (WARN, l.t("Will try again soon", "Θα ξαναδοκιμάσει σύντομα")),
+        Phase::Idle => (GOOD, l.t("Everything is backed up", "Όλα είναι στο backup")),
+        Phase::WaitingForNas => (WARN, l.t("Waiting for the NAS", "Περιμένει το NAS")),
+        Phase::WaitingForLegacy => {
+            (WARN, l.t("Waiting for LaptopBackup to finish", "Περιμένει να τελειώσει το LaptopBackup"))
+        }
+        Phase::LoginFailed => (BAD, l.t("The NAS rejected the login", "Το NAS απέρριψε τη σύνδεση")),
+        Phase::Paused => (WARN, l.t("Paused", "Σε παύση")),
+        Phase::Recovering => (ACCENT, l.t("Continuing an interrupted backup", "Συνεχίζει backup που διακόπηκε")),
+        Phase::Running => {
+            let t = match s.job.as_ref().map(|j| j.kind) {
+                Some(JobKind::Image) => {
+                    l.t("Backing up Windows and programs", "Backup των Windows και των προγραμμάτων")
+                }
+                Some(JobKind::Maintenance) => l.t("Cleaning up and checking", "Συντήρηση και έλεγχος"),
+                Some(JobKind::Restore) => l.t("Restoring", "Επαναφορά"),
+                _ => l.t("Backing up files", "Backup αρχείων"),
+            };
+            (ACCENT, t)
+        }
+    }
+}
+
+fn size(b: u64) -> String {
+    let (mut v, mut u) = (b as f64, 0);
+    while v >= 1000.0 && u < 4 {
+        v /= 1000.0;
+        u += 1;
+    }
+    format!("{v:.*} {}", if u == 0 || v >= 100.0 { 0 } else { 1 }, ["B", "kB", "MB", "GB", "TB"][u])
+}
+
+fn count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn duration(l: Lang, s: u64) -> String {
+    let (h, m) = (s / 3600, s % 3600 / 60);
+    let (hh, mm) = (l.t("h", "ώ"), l.t("min", "λεπτά"));
+    match (h, m) {
+        (0, 0) => l.t("under a minute", "κάτω από ένα λεπτό").into(),
+        (0, m) => format!("{m} {mm}"),
+        (h, m) => format!("{h} {hh} {m} {mm}"),
+    }
+}
+
+fn when<Z: TimeZone>(l: Lang, t: DateTime<Z>) -> String {
+    let t = t.with_timezone(&Local);
+    let days = (t.date_naive() - Local::now().date_naive()).num_days();
+    let day = match days {
+        0 => l.t("today", "σήμερα"),
+        -1 => l.t("yesterday", "χθες"),
+        1 => l.t("tomorrow", "αύριο"),
+        _ => return t.format("%d/%m/%Y %H:%M").to_string(),
+    };
+    format!("{day} {}", t.format("%H:%M"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_read_well() {
+        assert_eq!(size(999), "999 B");
+        assert_eq!(size(1_500_000_000), "1.5 GB");
+        assert_eq!(size(812_000_000_000), "812 GB");
+        assert_eq!(count(1_204_551), "1 204 551");
+        assert_eq!(duration(Lang(false), 7260), "2 h 1 min");
+    }
+
+    #[test]
+    fn the_form_keeps_what_it_does_not_show() {
+        let s = Settings { repository: "r".into(), system_image_days: 9, ..Default::default() };
+        let mut f = Form::default();
+        f.load(s.clone());
+        assert_eq!(f.settings(), s);
+    }
+}
