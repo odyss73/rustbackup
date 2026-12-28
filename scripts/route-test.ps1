@@ -37,7 +37,7 @@ $env:RESTIC_PASSWORD = 'route-test-password'
 & $restic init --quiet -r "$root\share\restic"
 if ($LASTEXITCODE -ne 0) { throw 'restic init failed' }
 # On the loopback interface: a fixed address on the real one would end its DHCP lease
-New-NetIPAddress -InterfaceAlias 'Loopback Pseudo-Interface 1' -IPAddress $ip -PrefixLength 32 | Out-Null
+New-NetIPAddress -InterfaceAlias 'Loopback Pseudo-Interface 1' -IPAddress $ip -PrefixLength 32 -PolicyStore ActiveStore | Out-Null
 Start-Sleep -Seconds 5
 
 $env:RUSTBACKUP_REPO_PASSWORD = 'route-test-password'
