@@ -242,7 +242,7 @@ impl Restic {
             p.bytes_per_second = bytes.rate();
             let left = p.bytes_total.saturating_sub(p.bytes_done);
             p.eta_seconds =
-                (p.bytes_total > 0 && p.bytes_per_second > 1.0).then(|| (left as f64 / p.bytes_per_second) as u64);
+                (p.bytes_total > 0 && p.bytes_per_second > 1.0).then_some((left as f64 / p.bytes_per_second) as u64);
             let idle = now - bytes.moved.max(io.moved);
             p.idle_seconds = idle.as_secs();
             if idle >= STALL && !stalled {
