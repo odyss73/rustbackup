@@ -4,9 +4,10 @@
 
 use crate::config::{Nas, Settings};
 use crate::proto::JobKind;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, TcpStream};
+use std::path::Path;
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -32,6 +33,15 @@ fn in_tailscale(ip: IpAddr) -> bool {
 }
 
 impl Route {
+    pub fn read(file: &Path) -> Result<Self> {
+        let name = || format!("Reading {}", file.display());
+        let text = std::fs::read_to_string(file).with_context(name)?;
+        // Windows PowerShell 5.1 starts UTF-8 files with a mark that is not JSON
+        let r: Self = serde_json::from_str(text.trim_start_matches('\u{feff}')).with_context(name)?;
+        r.validate()?;
+        Ok(r)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.name.trim().is_empty() || self.name.chars().count() > 40 || self.name.chars().any(char::is_control) {
             bail!("The name must have 1 to 40 characters.");
@@ -106,6 +116,16 @@ mod tests {
     fn only_tailscale_addresses_are_accepted() {
         for (ip, ok) in [("100.64.0.1", true), ("100.127.255.1", true), ("100.128.0.1", false), ("192.0.2.1", false)] {
             assert_eq!(Route { tailscale: ip.parse().unwrap(), ..example() }.validate().is_ok(), ok, "{ip}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_read_with_or_without_a_byte_order_mark() {
+        let d = tempfile::tempdir().unwrap();
+        for text in [EXAMPLE.to_string(), format!("\u{feff}{EXAMPLE}")] {
+            let f = d.path().join("route.json");
+            std::fs::write(&f, text).unwrap();
+            assert_eq!(Route::read(&f).unwrap(), example());
         }
     }
 

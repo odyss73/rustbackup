@@ -5,7 +5,7 @@ mod demo;
 mod os;
 
 use chrono::{DateTime, Local, TimeZone};
-use client::{Client, Event};
+use client::{Client, Event, RouteAction, RouteEvent};
 use eframe::egui::{self, Align, Color32, Layout, RichText, TextEdit};
 use rustbackup_core::config::{Nas, Settings};
 use rustbackup_core::proto::*;
@@ -116,6 +116,7 @@ struct App {
     needs_admin: bool,
     awake: bool,
     was_running: bool,
+    route_busy: bool,
 }
 
 impl App {
@@ -143,7 +144,8 @@ impl App {
         Self {
             client,
             lang: Lang(greek),
-            page: Page::Overview,
+            // Set by a restart as administrator from the settings
+            page: if std::env::args().any(|a| a == "--settings") { Page::Settings } else { Page::Overview },
             status: None,
             drives: vec![],
             snapshots: None,
@@ -157,6 +159,7 @@ impl App {
             needs_admin: false,
             awake: false,
             was_running: false,
+            route_busy: false,
         }
     }
 
@@ -182,6 +185,30 @@ impl App {
                     }
                 }
                 Event::Failed(e) => self.notice = Some((BAD, e)),
+                Event::Route(e) => {
+                    self.route_busy = false;
+                    let l = self.lang;
+                    self.notice = match e {
+                        RouteEvent::Nothing => None,
+                        RouteEvent::NeedsAdmin => {
+                            self.needs_admin = true;
+                            None
+                        }
+                        RouteEvent::Works => {
+                            let t = l.t(
+                                "It works: your backups open this way.",
+                                "Δουλεύει: τα backup σου ανοίγουν από εκεί.",
+                            );
+                            Some((GOOD, t.into()))
+                        }
+                        RouteEvent::Removed => Some((GOOD, l.t("Removed.", "Αφαιρέθηκε.").into())),
+                        RouteEvent::Refused(e) => Some((BAD, e)),
+                        RouteEvent::TestFailed(e) => {
+                            let t = l.t("It is loaded, but the test failed:", "Φορτώθηκε, αλλά ο έλεγχος απέτυχε:");
+                            Some((BAD, format!("{t} {e}")))
+                        }
+                    };
+                }
                 Event::Reply(r) => match r {
                     Response::Settings(s) => {
                         if s.is_none() {
@@ -591,6 +618,11 @@ impl App {
             return;
         }
         let keep = l.t("unchanged when empty", "κενό = δεν αλλάζει");
+        let route = match &self.status {
+            Some(Ok(s)) => s.route.clone(),
+            _ => None,
+        };
+        let (busy, mut action) = (self.route_busy, None);
         let f = &mut self.form;
         card(ui, |ui| {
             ui.strong(l.t("Where backups are stored", "Πού αποθηκεύονται"));
@@ -629,6 +661,45 @@ impl App {
                 ));
             }
         });
+        if f.s.nas.is_some() {
+            card(ui, |ui| {
+                ui.strong(l.t("Away from the NAS (advanced)", "Μακριά από το NAS (για προχωρημένους)"));
+                match &route {
+                    Some(name) => {
+                        let t = l.t("Loaded:", "Φορτωμένη διαδρομή:");
+                        ui.colored_label(GOOD, format!("{t} {name}"));
+                        ui.weak(l.t(
+                            "Used only when the NAS is not on this network.",
+                            "Χρησιμοποιείται μόνο όταν το NAS δεν είναι στο ίδιο δίκτυο.",
+                        ));
+                    }
+                    None => {
+                        ui.weak(l.t(
+                            "Load a JSON file with another way to the same NAS, for example through Tailscale.",
+                            "Φόρτωσε ένα αρχείο JSON με άλλη διαδρομή προς το ίδιο NAS, για παράδειγμα μέσω Tailscale.",
+                        ));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if ui.button("Import JSON...").clicked() {
+                            action = Some(RouteAction::Import);
+                        }
+                        if route.is_some() {
+                            if ui.button(l.t("Test", "Έλεγχος")).clicked() {
+                                action = Some(RouteAction::Test);
+                            }
+                            if ui.button(l.t("Remove", "Αφαίρεση")).clicked() {
+                                action = Some(RouteAction::Remove);
+                            }
+                        }
+                    });
+                    if busy {
+                        ui.spinner();
+                    }
+                });
+            });
+        }
         card(ui, |ui| {
             ui.strong(l.t("What is backed up", "Τι μπαίνει στο backup"));
             ui.columns(2, |c| {
@@ -698,6 +769,11 @@ impl App {
                 });
             }
         }
+        if let Some(a) = action {
+            self.route_busy = true;
+            self.notice = None;
+            self.client.route(a, l.t("Choose the JSON file", "Διάλεξε το αρχείο JSON"));
+        }
     }
 
     fn log_page(&mut self, ui: &mut egui::Ui) {
@@ -755,7 +831,7 @@ impl eframe::App for App {
                             self.lang.t("This needs administrator rights.", "Αυτό θέλει δικαιώματα διαχειριστή."),
                         );
                         if ui.button(self.lang.t("Restart as administrator", "Επανεκκίνηση ως διαχειριστής")).clicked()
-                            && os::restart_as_admin()
+                            && os::restart_as_admin(if self.page == Page::Settings { "--settings" } else { "" })
                         {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }

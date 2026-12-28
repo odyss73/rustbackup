@@ -2,7 +2,7 @@
 
 rustbackup normally waits until the NAS is on the local network. If the PC and the NAS are both in
 the same [Tailscale](https://tailscale.com) network, you can load a second way to the **same
-repository** from a JSON file. It is an advanced option without a page in the panel.
+repository** from a JSON file.
 
 [Example](remote-route.example.json). `tailscale` is the 100.x.y.z address of the NAS. Share, user
 and passwords stay those of the settings, so the file contains no secrets.
@@ -17,12 +17,13 @@ and passwords stay those of the settings, so the file contains no secrets.
 - The login is sent only if the connection really leaves from a Tailscale address of this PC.
 
 Turn on *Run unattended* in Tailscale on the PC, so that it stays connected when nobody is signed
-in. Then load the file in PowerShell as administrator:
+in. Then open **Settings** in the panel as administrator and choose **Import JSON** under *Away from
+the NAS*. The same from PowerShell as administrator:
 
 ```
 & "$env:ProgramFiles\rustbackup\rustbackup-service.exe" route import C:\path\route.json
 ```
 
-This also tests the connection. At home it checks that both ways lead to the same repository.
+Both also test the connection. At home it checks that both ways lead to the same repository.
 `route test` repeats the test and `route remove` deletes the route. Changing the NAS or the
 repository in the settings deletes it too.

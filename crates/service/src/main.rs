@@ -127,11 +127,7 @@ fn route(a: &[String]) -> Result<()> {
     let a: Vec<&str> = a.iter().map(String::as_str).collect();
     match a[..] {
         ["import", file] => {
-            let text = std::fs::read_to_string(file).with_context(|| format!("Reading {file}"))?;
-            // Windows PowerShell 5.1 starts UTF-8 files with a mark that is not JSON
-            let route: Route =
-                serde_json::from_str(text.trim_start_matches('\u{feff}')).with_context(|| format!("Reading {file}"))?;
-            route.validate()?;
+            let route = Route::read(file.as_ref())?;
             send(Request::SetRoute { route: Some(Box::new(route)) })?;
             println!("Loaded. Testing the connection...");
             send(Request::TestRoute)?;
