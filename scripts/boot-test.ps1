@@ -7,10 +7,10 @@ $root = 'C:\rb-restore-test'
 $ProgressPreference = 'SilentlyContinue'
 # The runner has MSYS2, whose servers are much faster than those of the Windows installer
 $ErrorActionPreference = 'Continue'
-C:\msys64\usr\bin\bash.exe -lc 'pacman -Sy --noconfirm --needed mingw-w64-x86_64-qemu' 2>&1 | Select-Object -Last 3 | Out-Host
+C:\msys64\usr\bin\bash.exe -lc 'pacman -Sy --noconfirm --needed mingw-w64-ucrt-x86_64-qemu' 2>&1 | Select-Object -Last 3 | Out-Host
 $ErrorActionPreference = 'Stop'
-$qemu = 'C:\msys64\mingw64\bin'
-$firmware = 'C:\msys64\mingw64\share\qemu'
+$qemu = 'C:\msys64\ucrt64\bin'
+$firmware = 'C:\msys64\ucrt64\share\qemu'
 $env:PATH = "$qemu;$env:PATH"
 Get-ChildItem "$firmware\edk2-x86_64*" | ForEach-Object { Write-Host $_.Name $_.Length }
 & "$qemu\qemu-img.exe" create -f qcow2 "$root\pc.qcow2" 20G | Out-Host
@@ -54,7 +54,7 @@ function Send-Line([string]$Text) {
 }
 try {
     # 127.0.0.1 does not answer inside the virtual PC, so the program asks what to do
-    for ($i = 1; $i -le 16; $i++) { Start-Sleep -Seconds 25; Show-Screen "start-$i" }
+    for ($i = 1; $i -le 24; $i++) { Start-Sleep -Seconds 15; Show-Screen "start-$i" }
     foreach ($a in 'a', '10.0.2.2', 'Nas-Test-4711!', '1', 'second computer password', '', '') { Send-Line $a; Start-Sleep -Seconds 4 }
     for ($i = 1; $i -le 3; $i++) { Start-Sleep -Seconds 15; Show-Screen "chosen-$i" }
     foreach ($a in '0', '1', 'ERASE 0') { Send-Line $a; Start-Sleep -Seconds 5; Show-Screen "disk-$a" }
