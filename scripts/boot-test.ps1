@@ -68,7 +68,7 @@ try {
     Start-Sleep -Seconds 30
     Show-Screen 'disks'
     foreach ($a in '0', '1', 'ERASE 0') { Send-Line $a; Start-Sleep -Seconds 5 }
-    Start-Sleep -Seconds 200
+    Start-Sleep -Seconds 330
     Show-Screen 'end'
     Send-Monitor 'quit'
     if (-not $p.WaitForExit(30000)) { throw 'The virtual PC did not stop.' }
@@ -79,12 +79,15 @@ try {
 
 # --- what is on the disk of the virtual PC now ---
 & "$qemu\qemu-img.exe" convert -O vhdx "$root\pc.qcow2" "$root\pc.vhdx"
-$disk = Mount-DiskImage -ImagePath "$root\pc.vhdx" -PassThru | Get-Disk
+# Windows does not mount sparse files. A copy is never sparse.
+cmd /c "copy /b `"$root\pc.vhdx`" `"$root\pc-copy.vhdx`"" | Out-Null
+fsutil sparse setflag "$root\pc-copy.vhdx" 0 | Out-Null
+$disk = Mount-DiskImage -ImagePath "$root\pc-copy.vhdx" -PassThru | Get-Disk
 $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' }
 if (-not [int][char]$part.DriveLetter) { $part | Add-PartitionAccessPath -AssignDriveLetter; $part = $part | Get-Partition }
 $w = $part.DriveLetter
 if ((Get-Content "${w}:\rb-files\me\letter.txt") -ne 'my letter') { throw 'The files were not restored.' }
 if ((Get-Content "${w}:\Program Files\App\app.txt") -ne 'from the image') { throw 'The programs were not restored.' }
 if (Test-Path "${w}:\rustbackup-unfinished.json") { throw 'The restore did not end.' }
-Dismount-DiskImage -ImagePath "$root\pc.vhdx" | Out-Null
+Dismount-DiskImage -ImagePath "$root\pc-copy.vhdx" | Out-Null
 Write-Host 'Boot test OK'
