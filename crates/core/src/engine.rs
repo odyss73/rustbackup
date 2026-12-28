@@ -379,12 +379,8 @@ impl Engine {
         })
     }
 
-    fn refresh_space(&self, config: &Config) {
-        let place = match &config.settings.nas {
-            Some(n) => n.root(),
-            None => config.settings.repository.clone(),
-        };
-        let v = platform::space(&place);
+    fn refresh_space(&self, r: &Restic) {
+        let v = platform::space(&r.repository);
         self.lock().space = v;
     }
 
@@ -412,16 +408,13 @@ impl Engine {
         self.lock().job = Some(Job { kind, started: Local::now(), progress: Progress::default() });
         let _awake = if config.settings.keep_awake { KeepAwake::new() } else { None };
         self.connect(config, access)?;
-        let direct = matches!(access, Access::Direct);
-        if direct {
-            self.refresh_space(config);
-        }
         if let Access::Route(r) = access {
             logs::write(&self.paths.logs(), kind, &format!("The NAS is not on this network. Using {}.", r.name));
         }
         let restic = self.restic(config, access)?;
         self.open_repository(&restic, kind)?;
-        if direct && kind != JobKind::Restore {
+        self.refresh_space(&restic);
+        if matches!(access, Access::Direct) && kind != JobKind::Restore {
             let name = std::env::var("COMPUTERNAME").unwrap_or_default();
             if let Err(e) = restore_kit::announce(&config.settings, &name) {
                 logs::write(&self.paths.logs(), kind, &format!("The note for the restore USB was not saved: {e:#}"));
@@ -478,7 +471,6 @@ impl Engine {
     }
 
     fn supervise(&self, r: &Restic, kind: JobKind, a: &[OsString]) -> Result<Outcome, Failure> {
-        let place = self.lock().config.clone().filter(|_| !r.remote);
         let mut last_space = Instant::now();
         let o = r.run(kind, a, &self.paths.logs(), &self.cancel, |p| {
             if let Some(j) = &mut self.lock().job {
@@ -486,9 +478,7 @@ impl Engine {
             }
             if last_space.elapsed() > Duration::from_secs(60) {
                 last_space = Instant::now();
-                if let Some(c) = &place {
-                    self.refresh_space(c);
-                }
+                self.refresh_space(r);
             }
         })?;
         if o.cancelled {

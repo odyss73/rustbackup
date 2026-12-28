@@ -51,6 +51,7 @@ Save-Route ($common + @{ name = 'Tailscale'; tailscale = $ip }) "$root\tailscale
 Invoke-Svc @('route', 'import', "$root\tailscale.json")
 $s = Wait-For 'backup through Tailscale' { param($s) $s.history.files_ok -and -not $s.job }
 Assert ($s.route -eq 'Tailscale' -and -not $s.nas_online) 'the status names the route'
+Assert ($s.storage_free -gt 0) 'the free space is read through the route'
 Invoke-Svc @('restore', 'latest', "$root\src", "$root\out1")
 Wait-For 'restore through Tailscale' { param($s) -not $s.job -and (Test-Path "$root\out1\a.txt") } | Out-Null
 
