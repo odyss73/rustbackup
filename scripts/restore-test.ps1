@@ -27,7 +27,11 @@ New-SmbShare -Name RBTEST -Path $share -FullAccess rbnas | Out-Null
 $fake = "$root\windows"
 New-Item -ItemType Directory -Path "$fake\Windows\System32\config", "$fake\Program Files\App" -Force | Out-Null
 Copy-Item C:\Windows\Boot "$fake\Windows" -Recurse
-Copy-Item C:\Windows\System32\bcdboot.exe "$fake\Windows\System32"
+Copy-Item C:\Windows\System32\bcdboot.exe, C:\Windows\System32\bootstr.dll "$fake\Windows\System32"
+foreach ($d in Get-ChildItem C:\Windows\System32\*-*\bootstr.dll.mui) {
+    $to = New-Item -ItemType Directory -Path "$fake\Windows\System32\$($d.Directory.Name)" -Force
+    Copy-Item $d.FullName, "$($d.DirectoryName)\bcdboot.exe.mui" $to.FullName -ErrorAction SilentlyContinue
+}
 Copy-Item C:\Windows\System32\config\BCD-Template "$fake\Windows\System32\config"
 Invoke-Native { reg save HKLM\SYSTEM "$fake\Windows\System32\config\SYSTEM" }
 Set-Content "$fake\Program Files\App\app.txt" 'from the image'

@@ -423,11 +423,11 @@ impl App {
     fn make_bootable(&self, efi: char, windows: char) -> Result<()> {
         println!("Making the disk start by itself ...");
         let win = root(windows).join("Windows");
-        // The tool of the restored Windows knows its own boot files
-        let own = win.join(r"System32\bcdboot.exe");
-        let tool = if own.is_file() { own.to_string_lossy().into_owned() } else { "bcdboot".into() };
         let target = format!("{efi}:");
-        quiet(&tool, &[win.as_os_str(), "/s".as_ref(), target.as_ref(), "/f".as_ref(), "UEFI".as_ref()])?;
+        let args = [win.as_os_str(), "/s".as_ref(), target.as_ref(), "/f".as_ref(), "UEFI".as_ref()];
+        // The tool of the restored Windows knows its own boot files best
+        let own = win.join(r"System32\bcdboot.exe").to_string_lossy().into_owned();
+        quiet(&own, &args).or_else(|_| quiet("bcdboot", &args))?;
 
         const HIVE: &str = r"HKLM\RUSTBACKUP_SYSTEM";
         let file = win.join(r"System32\config\SYSTEM");
