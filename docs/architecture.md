@@ -35,8 +35,7 @@ Only the few packs that were being written at that moment (64 MB each) are sent 
 
 `route.rs` holds an optional second way to the same repository, loaded from a JSON file and described
 in [remote-route.md](remote-route.md). `reach` in `engine.rs` decides before each job: local network,
-route, or wait. Failed jobs on a route are retried every 30 minutes instead of every 5, because servers
-on the internet block addresses that fail often.
+route, or wait.
 
 ## Rules that protect data
 

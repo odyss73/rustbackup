@@ -1,7 +1,6 @@
 #requires -RunAsAdministrator
 # For CI: the NAS of the settings does not exist on this network, and the installed
-# service reaches the repository through a Tailscale address and through SSH. This
-# computer plays all the other parts.
+# service reaches the repository at a Tailscale address, which this computer plays.
 $ErrorActionPreference = 'Stop'
 $app = Join-Path $env:ProgramFiles 'rustbackup'
 $svc = Join-Path $app 'rustbackup-service.exe'
@@ -55,35 +54,13 @@ Assert ($s.route -eq 'Tailscale' -and -not $s.nas_online) 'the status names the 
 Invoke-Svc @('restore', 'latest', "$root\src", "$root\out1")
 Wait-For 'restore through Tailscale' { param($s) -not $s.job -and (Test-Path "$root\out1\a.txt") } | Out-Null
 
-# --- SSH, with this computer as the server in the middle and as the NAS ---
-if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
-    Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 | Out-Null
-}
-Start-Service sshd
-$ssh = 'C:\ProgramData\ssh'
-& ssh-keygen -q -t ed25519 -N '""' -C rb -f "$root\key"
-if (-not (Test-Path "$root\key")) { throw 'ssh-keygen failed' }
-Copy-Item "$root\key.pub" "$ssh\administrators_authorized_keys" -Force
-icacls "$ssh\administrators_authorized_keys" /inheritance:r /grant 'SYSTEM:F' 'BUILTIN\Administrators:F' | Out-Null
-$hostKey = ((Get-Content "$ssh\ssh_host_ed25519_key.pub") -split ' ')[0..1] -join ' '
-$hop = @{ host = '127.0.0.1'; port = 22; user = $env:USERNAME; host_key = $hostKey }
-$route = $common + @{ name = 'VPS'; ssh = @{
-    jump = $hop; nas = $hop; repository = '/C:/rb-route-test/share/restic'
-    private_key = [IO.File]::ReadAllText("$root\key") } }
-Save-Route $route "$root\ssh.json"
-Invoke-Svc @('route', 'import', "$root\ssh.json")
-Invoke-Svc @('restore', 'latest', "$root\src", "$root\out2")
-Wait-For 'restore through SSH' { param($s) -not $s.job -and (Test-Path "$root\out2\a.txt") } | Out-Null
 Set-Content -LiteralPath "$root\src\b.txt" -Value 'two' -Encoding ASCII
 $before = Get-Date
 Invoke-Svc @('backup')
-Wait-For 'backup through SSH' { param($s) -not $s.job -and [datetime]$s.history.files_ok -gt $before } | Out-Null
+Wait-For 'second backup' { param($s) -not $s.job -and [datetime]$s.history.files_ok -gt $before } | Out-Null
+Wait-For 'maintenance waits for the local network' { param($s) $s.phase -eq 'waiting_for_nas' -and -not $s.history.maintenance_ok } | Out-Null
 $n = @(((& $svc snapshots) -join "`n") | ConvertFrom-Json | ForEach-Object { $_ }).Count
 Assert ($n -eq 2) "both backups are in the same repository ($n)"
-
-$users = (Get-Acl "$env:ProgramData\rustbackup\route-key").Access | Where-Object { $_.IdentityReference -match 'Users|Everyone' }
-Assert (-not $users) 'normal users cannot read the key'
 Invoke-Svc @('route', 'remove')
-Assert (-not (Test-Path "$env:ProgramData\rustbackup\route-key")) 'the key is gone after removing the route'
 Remove-NetIPAddress -IPAddress $ip -Confirm:$false
 Write-Host 'Route test OK'

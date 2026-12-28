@@ -135,7 +135,6 @@ fn route(a: &[String]) -> Result<()> {
             send(Request::SetRoute { route: Some(Box::new(route)) })?;
             println!("Loaded. Testing the connection...");
             send(Request::TestRoute)?;
-            println!("{file} contains the private key. Delete it or keep it somewhere safe.");
             Ok(())
         }
         ["test"] => send(Request::TestRoute),
