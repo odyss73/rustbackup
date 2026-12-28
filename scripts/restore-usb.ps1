@@ -60,7 +60,7 @@ function Save-Drivers([string]$Root) {
     New-Item -ItemType Directory -Path $dest -Force | Out-Null
     Copy-Tree $tmp $dest -Mirror
     Remove-Item -LiteralPath $tmp -Recurse -Force
-    $n = @(Get-ChildItem -LiteralPath $dest -Recurse -Filter *.inf).Count
+    $n = @(Get-ChildItem -LiteralPath $dest -Recurse -File -Filter *.inf).Count
     Write-Host "DRIVERS SAVED for $env:COMPUTERNAME ($model): $n"
 }
 
@@ -106,7 +106,8 @@ function New-BootImage($Storage, [string]$Drivers) {
             if ((Test-Path -LiteralPath $from) -and -not (Test-Path -LiteralPath (Join-Path $sys $dll))) { Copy-Item -LiteralPath $from -Destination $sys }
         }
         Invoke-Checked dism.exe @("/Image:$Mount", '/Set-ScratchSpace:512') | Out-Null
-        foreach ($inf in Get-ChildItem -LiteralPath $Drivers -Recurse -Filter *.inf | Where-Object { Test-StartDriver $_.FullName }) {
+        # -File, because the names of driver folders can end in .inf too
+        foreach ($inf in Get-ChildItem -LiteralPath $Drivers -Recurse -File -Filter *.inf | Where-Object { Test-StartDriver $_.FullName }) {
             try { Add-WindowsDriver -Path $Mount -Driver $inf.FullName | Out-Null; Write-Host "  driver OK: $($inf.Name)" }
             catch { Write-Host "  driver skipped: $($inf.Name) ($($_.Exception.Message))" }
         }

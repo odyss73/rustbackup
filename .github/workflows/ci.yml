@@ -60,12 +60,14 @@ jobs:
         run: powershell -ExecutionPolicy Bypass -File scripts\restore-test.ps1
 
       - name: Create the restore USB on a virtual disk
+        id: usb
         if: success() || failure()
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts\usb-test.ps1
 
       - name: Start a virtual PC from the restore USB
         shell: powershell
+        if: steps.usb.outcome == 'success' && !cancelled()
         timeout-minutes: 25
         run: powershell -ExecutionPolicy Bypass -File scripts\boot-test.ps1
 
