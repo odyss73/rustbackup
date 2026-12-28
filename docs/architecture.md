@@ -27,8 +27,8 @@ restic stores data in packs and writes its index every few minutes. If it is kil
 the newest packs are in the repository but not in the index, and a plain new run would
 send them again. The engine records in `history.json` that a run is incomplete. The next
 run first removes leftover locks, runs `restic repair index`, and then backs up as usual.
-`an_interrupted_backup_continues` in `crates/core/tests/e2e.rs` measures that nothing is
-sent twice.
+Only the few packs that were being written at that moment (64 MB each) are sent again.
+`an_interrupted_backup_continues` in `crates/core/tests/e2e.rs` measures this.
 
 ## Rules that protect data
 

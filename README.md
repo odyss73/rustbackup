@@ -16,7 +16,7 @@ change its settings and restore files. The interface speaks English and Greek.
 Many image backup tools throw away everything when a full backup is cut off, so a
 laptop that sleeps or leaves the network may never finish its first one. rustbackup
 stores data in pieces that are recognised later, and after an interruption it sends
-only what is missing.
+only what is missing, plus the few pieces that were on their way at that moment.
 
 ## What it does
 
@@ -51,6 +51,7 @@ The installer downloads restic and wimlib and verifies their checksums.
 ## Limits
 
 - One PC per repository. After an interruption, rustbackup removes the locks it finds there.
+- The automatic tests cover file backups on Windows. NAS logins and system images are tested by hand only.
 - Restoring a system image needs a bootable USB stick, which this repository does not build yet.
 - On Modern Standby laptops Windows can slow everything down while the display is off.
   There is a setting that keeps the display on during a backup while the panel is open.
