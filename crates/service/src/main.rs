@@ -1,10 +1,10 @@
 //! The rustbackup service, and a command line to install and control it.
 
 use anyhow::{bail, Context, Result};
-use rustbackup_core::config::{Nas, Settings};
+use rustbackup_core::config::{Config, Nas, Settings};
 use rustbackup_core::engine::Engine;
 use rustbackup_core::proto::{JobKind, Request, Response};
-use rustbackup_core::{ipc, legacy, paths::Paths, platform};
+use rustbackup_core::{ipc, legacy, paths::Paths, platform, restore_kit};
 use std::sync::Arc;
 
 #[cfg(windows)]
@@ -30,6 +30,9 @@ rustbackup-service - background backup service
       --source PATH        repeat for each folder or drive
       --nas HOST SHARE USER
       --image              also back up Windows and the programs
+
+  open-storage             connect this session to the storage with the saved login
+                           and print where it is (JSON, administrator)
 ";
 
 fn main() {
@@ -77,6 +80,7 @@ fn dispatch(a: &[String]) -> Result<()> {
             _ => bail!("Usage: restore SNAPSHOT FOLDER TARGET"),
         },
         Some("configure") => configure(&a[1..]),
+        Some("open-storage") => open_storage(),
         _ => {
             print!("{HELP}");
             Ok(())
@@ -110,6 +114,23 @@ fn send(r: Request) -> Result<()> {
         Response::NeedsAdmin => bail!("Run this as administrator."),
         Response::Error(e) => bail!("{e}"),
     }
+    Ok(())
+}
+
+/// For restore-usb.ps1, which writes to the share but should not handle passwords.
+fn open_storage() -> Result<()> {
+    let c = Config::load(&Paths::system())?.context("rustbackup is not configured yet.")?;
+    if let Some(n) = &c.settings.nas {
+        // The same check as before a backup: another network never receives the login
+        if let Some(want) = &n.mac {
+            if !platform::mac_of(&n.host).is_some_and(|got| platform::same_mac(want, &got)) {
+                bail!("The NAS is not on this network.");
+            }
+        }
+        platform::connect_share(n, &c.nas_password_plain()?)?;
+    }
+    let root = restore_kit::storage_root(&c.settings).context("The repository is not on a share or in a folder.")?;
+    println!("{}", serde_json::json!({ "root": root, "nas": c.settings.nas }));
     Ok(())
 }
 

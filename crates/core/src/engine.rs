@@ -8,6 +8,7 @@ use crate::paths::{write_atomic, Paths};
 use crate::platform::{self, KeepAwake, ShareError, SystemMutex};
 use crate::proto::*;
 use crate::restic::{self, Outcome, Restic};
+use crate::restore_kit;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Duration as Days, Local};
 use std::ffi::OsString;
@@ -21,8 +22,8 @@ const TICK: Duration = Duration::from_secs(30);
 const RETRY_MINUTES: i64 = 5;
 const MIN_PASSWORD: usize = 12;
 /// Kept identical to LaptopBackup, so its snapshots stay part of the same history.
-const TAG_FILES: &str = "laptop";
-const TAG_IMAGE: &str = "system";
+pub const TAG_FILES: &str = "laptop";
+pub const TAG_IMAGE: &str = "system";
 
 #[derive(Clone, Debug, PartialEq)]
 struct RestoreJob {
@@ -370,6 +371,12 @@ impl Engine {
         self.refresh_space(config);
         let restic = self.restic(config)?;
         self.open_repository(&restic, kind)?;
+        if kind != JobKind::Restore {
+            let name = std::env::var("COMPUTERNAME").unwrap_or_default();
+            if let Err(e) = restore_kit::announce(&config.settings, &name) {
+                logs::write(&self.paths.logs(), kind, &format!("The note for the restore USB was not saved: {e:#}"));
+            }
+        }
         if kind != JobKind::Restore && self.lock().history.incomplete {
             self.recover(&restic, kind)?;
         }

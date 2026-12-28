@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, restore-usb]
     tags: ["v*"]
   pull_request:
 
@@ -34,7 +34,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/rustbackup.exe, target/release/rustbackup-service.exe, scripts/*.ps1, README.md, LICENSE dist
+          Copy-Item target/release/rustbackup.exe, target/release/rustbackup-service.exe, target/release/rustbackup-restore.exe, scripts/install.ps1, scripts/uninstall.ps1, scripts/restore-usb.ps1, README.md, LICENSE dist
           Compress-Archive dist/* rustbackup-windows-x64.zip
           (Get-FileHash rustbackup-windows-x64.zip).Hash.ToLower() + "  rustbackup-windows-x64.zip" | Set-Content SHA256SUMS
 
@@ -54,6 +54,14 @@ jobs:
       - name: Back up and restore through the service
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts\smoke-test.ps1
+
+      - name: Restore a PC onto a virtual disk
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts\restore-test.ps1
+
+      - name: Create the restore USB on a virtual disk
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts\usb-test.ps1
 
       - name: Uninstall
         shell: powershell

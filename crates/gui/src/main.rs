@@ -31,6 +31,7 @@ fn main() -> eframe::Result {
 enum Page {
     Overview,
     Backups,
+    Usb,
     Settings,
     Log,
 }
@@ -228,6 +229,7 @@ impl App {
         for (p, text) in [
             (Page::Overview, l.t("Overview", "Επισκόπηση")),
             (Page::Backups, l.t("Backups and restore", "Backup και επαναφορά")),
+            (Page::Usb, l.t("Restore USB", "USB επαναφοράς")),
             (Page::Settings, l.t("Settings", "Ρυθμίσεις")),
             (Page::Log, l.t("Log", "Ιστορικό")),
         ] {
@@ -520,6 +522,63 @@ impl App {
         });
     }
 
+    fn usb(&mut self, ui: &mut egui::Ui) {
+        let l = self.lang;
+        ui.heading(l.t("Restore USB", "USB επαναφοράς"));
+        ui.label(l.t(
+            "One stick for all your PCs. It starts a PC whose Windows no longer works, lists the computers that \
+             back up to the same storage, and rebuilds the one you choose.",
+            "Ένα στικάκι για όλους τους υπολογιστές σου. Ξεκινά έναν υπολογιστή που δεν ανοίγει πια, δείχνει ποιοι \
+             υπολογιστές έχουν backup στον ίδιο χώρο, και ξαναστήνει αυτόν που θα διαλέξεις.",
+        ));
+        let mut run = None;
+        card(ui, |ui| {
+            ui.strong(l.t("1. On every PC", "1. Σε κάθε υπολογιστή"));
+            ui.label(l.t(
+                "Save its drivers next to the backups, so that the stick finds its network and disk.",
+                "Αποθήκευσε τους drivers του δίπλα στα backup, για να βρίσκει το στικάκι το δίκτυο και τον δίσκο του.",
+            ));
+            if ui.button(l.t("Save the drivers of this PC", "Αποθήκευση των drivers")).clicked() {
+                run = Some(true);
+            }
+        });
+        card(ui, |ui| {
+            ui.strong(l.t("2. Once, on any PC", "2. Μία φορά, σε έναν υπολογιστή"));
+            ui.label(l.t(
+                "Connect a USB stick of 8 GB or more. Everything on it is erased, after you confirm. \
+                 Make it again when you add a PC.",
+                "Σύνδεσε ένα USB από 8 GB και πάνω. Σβήνονται όλα όσα έχει, αφού το επιβεβαιώσεις. \
+                 Ξαναφτιάξ' το όταν προσθέσεις υπολογιστή.",
+            ));
+            if ui.button(l.t("Create the USB stick", "Δημιουργία USB")).clicked() {
+                run = Some(false);
+            }
+        });
+        if !self.form.s.system_image {
+            ui.colored_label(
+                WARN,
+                l.t(
+                    "The backup of this PC does not include Windows and the programs. Turn it on in the settings, \
+                     or the stick cannot rebuild this PC.",
+                    "Το backup αυτού του υπολογιστή δεν έχει τα Windows και τα προγράμματα. Ενεργοποίησέ το στις \
+                     ρυθμίσεις, αλλιώς το στικάκι δεν μπορεί να τον ξαναστήσει.",
+                ),
+            );
+        }
+        ui.weak(l.t(
+            "The stick contains no passwords. You need the NAS password and the encryption password to use it.",
+            "Το στικάκι δεν περιέχει κωδικούς. Για να το χρησιμοποιήσεις θα χρειαστείς τον κωδικό του NAS και τον \
+             κωδικό κρυπτογράφησης.",
+        ));
+        if let Some(export) = run {
+            self.notice = Some(if os::restore_usb(export) {
+                (GOOD, l.t("Continue in the window that opened.", "Συνέχισε στο παράθυρο που άνοιξε.").into())
+            } else {
+                (BAD, l.t("It did not start.", "Δεν ξεκίνησε.").into())
+            });
+        }
+    }
+
     fn settings(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
         ui.heading(l.t("Settings", "Ρυθμίσεις"));
@@ -709,6 +768,7 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.page {
                 Page::Overview => self.overview(ui),
                 Page::Backups => self.backups(ui),
+                Page::Usb => self.usb(ui),
                 Page::Settings => self.settings(ui),
                 Page::Log => {}
             });

@@ -137,7 +137,8 @@ fn forward(r: impl Read + Send + 'static, tx: mpsc::Sender<Event>, wrap: fn(Stri
 }
 
 impl Restic {
-    fn command(&self) -> Command {
+    /// restic with its repository and password set, and without arguments.
+    pub fn command(&self) -> Command {
         let mut c = Command::new(&self.exe);
         // Nothing from the environment of the service may redirect restic
         for (k, _) in std::env::vars_os() {

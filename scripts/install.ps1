@@ -18,7 +18,8 @@ $Legacy = Join-Path $env:ProgramData 'LaptopBackup'
 $Svc    = Join-Path $App 'rustbackup-service.exe'
 
 if (-not [Environment]::Is64BitOperatingSystem) { throw 'rustbackup needs 64-bit Windows.' }
-foreach ($exe in 'rustbackup.exe', 'rustbackup-service.exe') {
+$Files  = 'rustbackup.exe', 'rustbackup-service.exe', 'rustbackup-restore.exe', 'restore-usb.ps1'
+foreach ($exe in $Files) {
     if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $exe))) { throw "$exe must be next to this script." }
 }
 
@@ -67,7 +68,7 @@ try {
     # A running job ends here and continues after the update
     if ($old) { Stop-Service rustbackup -Force }
     Get-Process rustbackup -ErrorAction SilentlyContinue | Stop-Process -Force
-    foreach ($exe in 'rustbackup.exe', 'rustbackup-service.exe') {
+    foreach ($exe in $Files) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $exe) -Destination $App -Force
     }
     Install-Restic $temp
