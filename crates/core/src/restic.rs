@@ -255,6 +255,10 @@ impl Restic {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            if kind == JobKind::Image && p.bytes_done > 0 {
+                let read = if p.estimated { None } else { group.io().map(|io| io.read) };
+                estimate(&mut p, read);
+            }
             if cancel.load(Ordering::Relaxed) && !cancelled {
                 cancelled = true;
                 log("Stopping on request. It continues later from what is already stored.");
@@ -306,9 +310,6 @@ impl Restic {
                 io.add(now, read);
                 p.io_read_per_second = io.rate();
             }
-            if kind == JobKind::Image {
-                estimate(&mut p);
-            }
             p.bytes_per_second = bytes.rate();
             let left = p.bytes_total.saturating_sub(p.bytes_done);
             p.eta_seconds =
@@ -333,11 +334,13 @@ impl Restic {
 
 /// restic does not know how large the image will be. wimlib reads everything once before the
 /// first byte arrives and then again to send it, so what was read until then is the size.
-fn estimate(p: &mut Progress) {
+/// `read`: now, while `io_read` in `p` is from the last tick.
+fn estimate(p: &mut Progress, read: Option<u64>) {
     if !p.estimated {
-        let Some(read) = p.io_read.filter(|_| p.bytes_done > 0 && p.bytes_total == 0) else { return };
+        let Some(read) = read.filter(|_| p.bytes_done > 0 && p.bytes_total == 0) else { return };
+        // What has arrived meanwhile was read twice more: from the disk and from the pipe
+        p.bytes_total = read.saturating_sub(2 * p.bytes_done).max(p.io_read.unwrap_or(0));
         p.estimated = true;
-        p.bytes_total = read;
     }
     p.bytes_total = p.bytes_total.max(p.bytes_done);
     // The end itself comes when restic says so
@@ -430,17 +433,15 @@ mod tests {
                 .unwrap()
         };
         let mut p = Progress { io_read: Some(700), ..Default::default() };
-        estimate(&mut p);
+        estimate(&mut p, Some(800));
         assert!(!p.estimated && p.percent.is_none(), "still reading for the first time");
-        p.io_read = Some(1000);
-        apply(status(10), &mut p, &mut None, &|_| {});
-        estimate(&mut p);
-        p.io_read = Some(2000);
+        apply(status(100), &mut p, &mut None, &|_| {});
+        estimate(&mut p, Some(1200));
         apply(status(500), &mut p, &mut None, &|_| {});
-        estimate(&mut p);
+        estimate(&mut p, None);
         assert_eq!((p.estimated, p.bytes_total, p.percent), (true, 1000, Some(50.0)));
         apply(status(1200), &mut p, &mut None, &|_| {});
-        estimate(&mut p);
+        estimate(&mut p, None);
         assert_eq!((p.bytes_total, p.percent), (1200, Some(99.0)));
     }
 
