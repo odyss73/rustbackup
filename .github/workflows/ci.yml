@@ -112,12 +112,6 @@ jobs:
         timeout-minutes: 25
         run: powershell -ExecutionPolicy Bypass -File scripts\boot-test.ps1
 
-      - name: Back up through NFS
-        if: success() || failure()
-        timeout-minutes: 15
-        shell: powershell
-        run: powershell -ExecutionPolicy Bypass -File scripts\protocol-test.ps1 -Nfs
-
       - name: Uninstall
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts\setup-test.ps1 -Uninstall

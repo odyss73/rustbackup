@@ -99,7 +99,7 @@ impl Remote {
                     r.env.push(("RCLONE_NO_CHECK_CERTIFICATE".into(), "true".into()));
                 }
             }
-            Protocol::Smb | Protocol::Nfs => bail!("Windows opens this storage by itself."),
+            Protocol::Smb => bail!("Windows opens this storage by itself."),
         }
         if !matches!(nas.protocol, Protocol::Webdav | Protocol::Webdavs) {
             r.env.push(("RCLONE_CONFIG_NAS_HOST".into(), nas.host.clone()));

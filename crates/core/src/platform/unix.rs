@@ -75,9 +75,6 @@ pub fn disconnect_share(_: &Nas) {}
 pub fn connect_share(_: &Nas, _: &str) -> Result<(), ShareError> {
     Err(ShareError::Other("Shares are supported on Windows only".into()))
 }
-pub fn enable_nfs() -> Result<()> {
-    anyhow::bail!("NFS is supported on Windows only.")
-}
 pub fn space(path: &str) -> Option<(u64, u64)> {
     let c = std::ffi::CString::new(path).ok()?;
     // SAFETY: `s` is a plain C struct filled by statvfs, read only after success

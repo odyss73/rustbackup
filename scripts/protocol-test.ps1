@@ -1,6 +1,5 @@
 #requires -RunAsAdministrator
 # For CI: the installed service backs up to storage that is not a Windows share.
-param([switch]$Nfs)
 $ErrorActionPreference = 'Stop'
 $app = Join-Path $env:ProgramFiles 'rustbackup'
 $svc = Join-Path $app 'rustbackup-service.exe'
@@ -33,13 +32,12 @@ function Test-Everything([string]$Name, [string]$Folder) {
     Wait-For "${Name}: restore" { param($s) -not $s.job -and (Test-Path "$root\out-$Name\a.txt") } | Out-Null
 }
 
-New-Item -ItemType Directory -Path "$root\sftp\Backup", "$root\nfs", "$root\src", "$root\drivers" -Force | Out-Null
+New-Item -ItemType Directory -Path "$root\sftp\Backup", "$root\src", "$root\drivers" -Force | Out-Null
 Set-Content -LiteralPath "$root\src\a.txt" -Value 'one' -Encoding ASCII
 Set-Content -LiteralPath "$root\drivers\a.inf" -Value 'driver' -Encoding ASCII
 $env:RUSTBACKUP_REPO_PASSWORD = 'k7m2x-9qwer-tyupa-sdfgh-jkzxc'
 $env:RUSTBACKUP_NAS_PASSWORD = 'Nas-Test-4713!'
 
-if (-not $Nfs) {
 # --- SFTP ---
 $server = Start-Process $rclone -PassThru -WindowStyle Hidden -ArgumentList 'serve', 'sftp', "$root\sftp", '--addr', '127.0.0.1:2023', '--user', 'rbsftp', '--pass', $env:RUSTBACKUP_NAS_PASSWORD
 Start-Sleep -Seconds 3
@@ -50,15 +48,4 @@ Invoke-Svc @('drivers', 'push', "$root\drivers")
 Invoke-Svc @('drivers', 'pull', "$root\pulled")
 Assert (Test-Path "$root\pulled\$pc\a.inf") 'sftp: drivers for the restore USB go there and back'
 Stop-Process -Id $server.Id
-Write-Host 'SFTP test OK'
-return
-}
-
-# --- NFS, next to a Windows share of the same name that this PC may not open ---
-Install-WindowsFeature FS-NFS-Service | Out-Host
-New-NfsShare -Name RBNFS -Path "$root\nfs" -Authentication sys -EnableAnonymousAccess $true -AnonymousUid -2 -AnonymousGid -2 -Permission readwrite | Out-Host
-icacls "$root\nfs" /grant '*S-1-1-0:(OI)(CI)F' '*S-1-5-7:(OI)(CI)F' | Out-Null
-New-SmbShare -Name RBNFS -Path "$root\sftp" -NoAccess Everyone | Out-Null
-Invoke-Svc @('configure', '--repository', '""', '--source', "$root\src", '--nas', '127.0.0.1', 'RBNFS', '""', '--protocol', 'nfs')
-Test-Everything 'nfs' "$root\nfs"
-Write-Host 'NFS test OK'
+Write-Host 'Protocol test OK'

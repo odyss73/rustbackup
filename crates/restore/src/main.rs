@@ -207,14 +207,6 @@ impl App {
     fn storage(&self) -> Result<Storage> {
         ui::title("Where the backups are");
         let Some(mut nas) = self.stick_config().nas else { return self.local_storage() };
-        if nas.protocol == Protocol::Nfs {
-            println!("This system cannot use NFS. The same folder can be opened as a Windows share or with SFTP,");
-            println!("if you turn that on in the settings of the NAS.");
-            let sftp = ui::choose("1 = Windows share, 2 = SFTP", 2, Some(1))? == 1;
-            nas.protocol = if sftp { Protocol::Sftp } else { Protocol::Smb };
-            nas.share = ui::ask(if sftp { "Folder on the NAS" } else { "Name of the share" })?;
-            nas.user = ui::ask("NAS user")?;
-        }
         loop {
             let p = nas.protocol;
             println!("NAS: {} ({})   folder: {}   user: {}", nas.host, p.name(), nas.share, nas.user);

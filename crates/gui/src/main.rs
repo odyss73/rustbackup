@@ -837,16 +837,13 @@ impl App {
                 }
                 match p {
                     Protocol::Smb => field(ui, "Share", &mut f.share, "Backup", false),
-                    Protocol::Nfs => field(ui, "NFS export", &mut f.share, "/share/Backup", false),
                     _ => {
                         let hint = l.t("empty: where the login leads", "κενό: εκεί που οδηγεί η σύνδεση");
                         field(ui, l.t("Folder on the NAS", "Φάκελος στο NAS"), &mut f.share, hint, false)
                     }
                 }
-                if p.has_login() {
-                    field(ui, l.t("User", "Χρήστης"), &mut f.user, "backup", false);
-                    field(ui, l.t("NAS password", "Κωδικός NAS"), &mut f.nas_password, keep, true);
-                }
+                field(ui, l.t("User", "Χρήστης"), &mut f.user, "backup", false);
+                field(ui, l.t("NAS password", "Κωδικός NAS"), &mut f.nas_password, keep, true);
                 field(
                     ui,
                     l.t("Hardware address (MAC)", "Διεύθυνση MAC"),
@@ -1264,7 +1261,6 @@ fn protocol_name(l: Lang, p: Protocol) -> &'static str {
         Protocol::Ftp => l.t("FTP (not encrypted)", "FTP (χωρίς κρυπτογράφηση)"),
         Protocol::Webdavs => "WebDAV (HTTPS)",
         Protocol::Webdav => l.t("WebDAV (HTTP, not encrypted)", "WebDAV (HTTP, χωρίς κρυπτογράφηση)"),
-        Protocol::Nfs => "NFS",
     }
 }
 
@@ -1323,14 +1319,6 @@ fn protocol_part(ui: &mut egui::Ui, l: Lang, f: &mut Form) {
             ui.weak(l.t(
                 "Save remembers this server. Later the password is sent only to the same one.",
                 "Η αποθήκευση θυμάται αυτόν τον server. Μετά ο κωδικός στέλνεται μόνο στον ίδιο.",
-            ));
-        }
-        Protocol::Nfs => {
-            ui.weak(l.t(
-                "NFS has no password: the NAS decides which PCs may write. Save also turns on the NFS client of \
-                 Windows, which Windows Home does not have.",
-                "Το NFS δεν έχει κωδικό: το NAS ορίζει ποια PC γράφουν. Η αποθήκευση ενεργοποιεί και το NFS των \
-                 Windows, που δεν υπάρχει στα Windows Home.",
             ));
         }
         Protocol::Smb => {}
