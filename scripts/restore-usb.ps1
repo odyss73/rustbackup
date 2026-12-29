@@ -108,19 +108,23 @@ function Save-Drivers($Storage) {
     $tmp = Join-Path $Work 'export'
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-    # From the registry and not from DISM or WMI: those can wait for minutes, for example
-    # while Windows Update works, and say nothing
-    $known = 'HKLM:\SYSTEM\DriverDatabase\DriverInfFiles'
+    # From the files and not from DISM or WMI: those can wait for minutes, for example while
+    # Windows Update works, and say nothing. Windows keeps a copy of the .inf of each added
+    # driver as oem1.inf, oem2.inf ...
     $store = Join-Path $env:SystemRoot 'System32\DriverStore\FileRepository'
-    $names = @(Get-ChildItem -LiteralPath $known | ForEach-Object { $_.PSChildName } | Where-Object { $_ -match '^oem\d+\.inf$' })
+    $added = @(Get-ChildItem (Join-Path $env:SystemRoot 'INF') -File -Filter 'oem*.inf')
+    $sums = @{}
+    foreach ($f in $added) { $sums[(Get-FileHash -LiteralPath $f.FullName).Hash] = $f.Length }
+    $folders = @(Get-ChildItem (Join-Path $store '*_amd64_*\*.inf') -File |
+        Where-Object { $sums.Values -contains $_.Length -and $sums.ContainsKey((Get-FileHash -LiteralPath $_.FullName).Hash) } |
+        ForEach-Object { $_.DirectoryName })
     # Network drivers that came with Windows itself are not part of that list
-    $names += Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue |
-        Where-Object { $_.GetValue('MatchingDeviceId') -match '^(PCI|USB)\\' } | ForEach-Object { $_.GetValue('InfPath') }
-    $folders = @($names | Where-Object { $_ } | Sort-Object -Unique | ForEach-Object {
-        $key = Get-Item -LiteralPath "$known\$_" -ErrorAction SilentlyContinue
-        if ($key) { @($key.GetValue('')) | Where-Object { $_ } | ForEach-Object { Join-Path $store $_ } }
-    } | Where-Object { (Test-Path -LiteralPath $_) -and $TooLarge -notcontains (Get-Class $_) } | Sort-Object -Unique)
-    if (-not $folders) { throw 'The list of drivers could not be read.' }
+    $folders += Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue |
+        Where-Object { $_.GetValue('MatchingDeviceId') -match '^(PCI|USB)\\' } | ForEach-Object { $_.GetValue('InfPath') } |
+        Where-Object { $_ -and $_ -notlike 'oem*' } | Sort-Object -Unique |
+        ForEach-Object { Get-ChildItem (Join-Path $store "${_}_amd64_*") -Directory } | ForEach-Object { $_.FullName }
+    $folders = @($folders | Sort-Object -Unique | Where-Object { $TooLarge -notcontains (Get-Class $_) })
+    if ($added -and -not $folders) { throw 'The list of drivers could not be read.' }
     Start-Step 'drivers-copy'
     Copy-Folders $folders { param($p) Join-Path $tmp (Split-Path $p -Leaf) }
     # The same value the USB stick reads, to recognise this model
