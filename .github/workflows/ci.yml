@@ -54,6 +54,11 @@ jobs:
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts\setup-test.ps1
 
+      - name: Open the panel without settings and without a graphics card
+        timeout-minutes: 4
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts\panel-test.ps1
+
       - name: Test with the installed restic
         shell: pwsh
         run: |

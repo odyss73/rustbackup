@@ -9,28 +9,82 @@ use client::{Client, Event, RouteAction, RouteEvent};
 use eframe::egui::{self, Align, Color32, Layout, RichText, TextEdit};
 use rustbackup_core::config::{Nas, Settings};
 use rustbackup_core::proto::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 const ACCENT: Color32 = Color32::from_rgb(226, 113, 52);
 const GOOD: Color32 = Color32::from_rgb(92, 178, 112);
 const WARN: Color32 = Color32::from_rgb(222, 165, 60);
 const BAD: Color32 = Color32::from_rgb(222, 92, 84);
 
-fn main() -> eframe::Result {
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let [flag, job] = &args[..] {
         if flag == "--route" {
             std::process::exit(client::elevated_route(job) as i32);
         }
     }
-    let demo = std::env::args().any(|a| a == "--demo");
+    // Many PCs have no usable OpenGL: virtual machines, remote sessions, missing graphics
+    // drivers. Direct3D always works there, if necessary on the processor alone. It gets
+    // a new process, because the failed attempt may leave the window system half started.
+    let direct3d = args.iter().any(|a| a == DIRECT3D);
+    let Err(e) = show(args.iter().any(|a| a == "--demo"), direct3d) else { return };
+    if cfg!(windows) && !direct3d && !STARTED.load(Ordering::Relaxed) {
+        let again =
+            std::env::current_exe().and_then(|p| std::process::Command::new(p).args(&args).arg(DIRECT3D).spawn());
+        if again.is_ok() {
+            return;
+        }
+    }
+    os::show_error(&format!("rustbackup {}\n\n{e}", rustbackup_core::VERSION));
+    eprintln!("{e}");
+    std::process::exit(1);
+}
+
+const DIRECT3D: &str = "--direct3d";
+/// The window was created, so a later error is not about the graphics.
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Runs the window until it is closed. A panic is returned as an error too: without a
+/// console the program would otherwise disappear without a word.
+fn show(demo: bool, direct3d: bool) -> Result<(), String> {
     let title = if demo { "rustbackup (demo data)" } else { "rustbackup" };
     let mut viewport =
         egui::ViewportBuilder::default().with_inner_size([980.0, 680.0]).with_min_inner_size([760.0, 520.0]);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native(title, options, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, demo)))))
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    #[cfg(windows)]
+    {
+        options.renderer = if direct3d { eframe::Renderer::Wgpu } else { eframe::Renderer::Glow };
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(new) = &mut options.wgpu_options.wgpu_setup {
+            new.instance_descriptor.backends = wgpu::Backends::DX12;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = direct3d;
+    let last = Arc::new(Mutex::new(String::new()));
+    let l = last.clone();
+    std::panic::set_hook(Box::new(move |i| {
+        eprintln!("{i}");
+        *l.lock().unwrap_or_else(|e| e.into_inner()) = i.to_string();
+    }));
+    let run = move || {
+        eframe::run_native(
+            title,
+            options,
+            Box::new(move |cc| {
+                STARTED.store(true, Ordering::Relaxed);
+                Ok(Box::new(App::new(&cc.egui_ctx, demo)))
+            }),
+        )
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+        Ok(r) => r.map_err(|e| e.to_string()),
+        Err(_) => Err(last.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
