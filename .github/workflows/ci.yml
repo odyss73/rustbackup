@@ -1,57 +1,73 @@
-name: CI
-
+# Temporary: can VirtualBox with EFI start a PC from a USB stick, both emulated and passed through?
+name: VirtualBox USB check
 on:
   push:
     branches: [restore-usb-boot]
-    tags: ["v*"]
-  pull_request:
-
 permissions:
   contents: read
-
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  windows:
-    runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        accel: [tcg, whpx]
+  vbox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: cargo build --workspace --release --locked
-
-      - name: Package
-        shell: pwsh
+      - name: Install VirtualBox
         run: |
-          New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/rustbackup.exe, target/release/rustbackup-service.exe, target/release/rustbackup-restore.exe, scripts/install.ps1, scripts/uninstall.ps1, scripts/restore-usb.ps1, README.md, LICENSE dist
-          Compress-Archive dist/* rustbackup-windows-x64.zip
-          (Get-FileHash rustbackup-windows-x64.zip).Hash.ToLower() + "  rustbackup-windows-x64.zip" | Set-Content SHA256SUMS
-
-      - name: Install
-        shell: powershell
+          ls -l /dev/kvm; uname -r
+          curl -fsSL https://www.virtualbox.org/download/oracle_vbox_2016.asc | sudo gpg --dearmor -o /usr/share/keyrings/vbox.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/vbox.gpg] https://download.virtualbox.org/virtualbox/debian noble contrib" | sudo tee /etc/apt/sources.list.d/vbox.list
+          sudo apt-get update -q
+          sudo apt-get install -y -q virtualbox-7.2 linux-headers-$(uname -r) grub-efi-amd64-bin mtools dosfstools
+          sudo apt-get install -y -q linux-modules-extra-$(uname -r) || true
+          sudo /sbin/vboxconfig || sudo cat /var/log/vbox-setup.log
+          VBoxManage --version
+      - name: Make a stick
         run: |
-          powershell -ExecutionPolicy Bypass -File dist\install.ps1
-          if ($LASTEXITCODE -ne 0) { throw 'The installation failed.' }
-          Get-Service rustbackup
-
-      - name: Restore a PC onto a virtual disk
-        shell: powershell
-        run: powershell -ExecutionPolicy Bypass -File scripts\restore-test.ps1
-
-      - name: Create the restore USB on a virtual disk
-        id: usb
-        if: success() || failure()
-        shell: powershell
-        run: powershell -ExecutionPolicy Bypass -File scripts\usb-test.ps1
-
-      - name: Start a virtual PC from the restore USB
-        shell: powershell
-        if: steps.usb.outcome == 'success' && !cancelled()
-        timeout-minutes: 25
-        run: powershell -ExecutionPolicy Bypass -File scripts\boot-test.ps1 -Accel ${{ matrix.accel }}
-
+          printf 'serial --unit=0 --speed=115200\nterminal_output serial console\nwhile true; do\necho STICK STARTED\nls\nsleep 3\ndone\n' > grub.cfg
+          grub-mkstandalone -O x86_64-efi -o bootx64.efi --modules="part_msdos fat serial terminal sleep ls echo" "boot/grub/grub.cfg=grub.cfg"
+          truncate -s 512M stick.img
+          echo 'start=2048, type=c, bootable' | sfdisk stick.img
+          mkfs.vfat -F 32 --offset 2048 stick.img 523264
+          mmd -i stick.img@@1M ::/EFI ::/EFI/BOOT
+          mcopy -i stick.img@@1M bootx64.efi ::/EFI/BOOT/BOOTX64.EFI
+      - name: Start virtual PCs
+        run: |
+          sudo modprobe -r kvm_intel kvm_amd kvm || true
+          sudo modprobe vboxdrv; lsmod | grep vbox
+          V="sudo VBoxManage"
+          make() { # name, secure boot
+            $V createvm --name $1 --ostype Windows11_64 --register
+            $V modifyvm $1 --memory 2048 --cpus 1 --firmware efi64 --chipset ich9 --usb-xhci on --nic1 none --uart1 0x3F8 4 --uart-mode1 file $PWD/$1.log --graphicscontroller vboxsvga --vram 64
+            $V storagectl $1 --name SATA --add sata --controller IntelAhci --portcount 2
+            $V createmedium disk --filename $PWD/$1-disk.vdi --size 20000
+            $V storageattach $1 --storagectl SATA --port 0 --type hdd --medium $PWD/$1-disk.vdi
+          }
+          result() {
+            for i in $(seq 1 24); do sudo grep -aq 'STICK STARTED' $1.log 2>/dev/null && break; sleep 5; done
+            $V controlvm $1 screenshotpng $PWD/$1.png || true
+            sudo grep -aq 'STICK STARTED' $1.log && echo "RESULT $1: BOOTED" || echo "RESULT $1: NO"
+            sudo head -c 1500 $1.log | strings | head -20
+            $V controlvm $1 poweroff || true; sleep 5
+          }
+          # 1: a virtual stick in the VM's own USB storage controller
+          $V convertfromraw stick.img emulated.vdi
+          make emulated
+          $V storagectl emulated --name USB --add usb
+          $V storageattach emulated --storagectl USB --port 0 --type hdd --medium $PWD/emulated.vdi
+          $V startvm emulated --type headless; result emulated
+          # 2: a USB stick on the host, given to the VM by a filter, as with a real one
+          sudo modprobe dummy_hcd is_super_speed=0 is_high_speed=1 && sudo modprobe g_mass_storage file=$PWD/stick.img removable=1 idVendor=0x0781 idProduct=0x5567 iSerialNumber=1234567890 iManufacturer=Test iProduct=Stick
+          sleep 5; lsusb
+          $V list usbhost
+          make passed
+          $V usbfilter add 0 --target passed --name stick --vendorid 0781 --productid 5567
+          $V startvm passed --type headless; result passed
+          $V list usbhost
+          sudo grep -iE 'usb|EFI' "/root/VirtualBox VMs/passed/Logs/VBox.log" | tail -40
+          sudo chown $USER *.png *.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vbox
+          path: |
+            *.png
+            *.log
