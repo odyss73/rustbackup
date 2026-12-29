@@ -460,10 +460,15 @@ impl App {
             if copied.is_err() {
                 let _ = source.kill();
             }
-            all.store(copied.is_ok(), Ordering::Relaxed);
+            all.store(true, Ordering::Relaxed);
             (copied, apply.wait(), source.wait())
         });
         let (a, b) = (a?, b?);
+        // wimlib checks every file against its checksum. It ends as soon as it has them all and
+        // leaves the index behind them unread: a pipe that it closed is then not an error
+        if a.success() {
+            return Ok(());
+        }
         let tail = |n: &str| {
             let t = std::fs::read_to_string(logs.join(n)).unwrap_or_default();
             t.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no details").to_string()
@@ -471,11 +476,11 @@ impl App {
         if !b.success() && copied.is_ok() {
             bail!("Reading the backup: {}", tail("restic.log"));
         }
-        if !a.success() {
-            bail!("Writing Windows: {}", tail("wimlib-errors.log"));
+        let said = tail("wimlib-errors.log");
+        match copied {
+            Err(e) if format!("{e}") == READING => Err(e),
+            _ => bail!("Writing Windows: {said} ({a})"),
         }
-        copied?;
-        Ok(())
     }
 
     fn make_bootable(&self, efi: char, windows: char) -> Result<()> {
@@ -677,10 +682,12 @@ fn free_letters() -> Result<(char, char)> {
     free.next().zip(free.next()).map(|(w, e)| (e, w)).context("There are not enough free drive letters.")
 }
 
+const READING: &str = "Reading the backup";
+
 fn copy(mut from: impl Read, mut to: impl Write, moved: &AtomicU64) -> Result<()> {
     let mut buf = vec![0; 1 << 20];
     loop {
-        let n = from.read(&mut buf).context("Reading the backup")?;
+        let n = from.read(&mut buf).context(READING)?;
         if n == 0 {
             return to.flush().context("Writing Windows");
         }

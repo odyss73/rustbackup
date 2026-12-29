@@ -35,6 +35,12 @@ foreach ($d in Get-ChildItem C:\Windows\System32\*-*\bootstr.dll.mui) {
 Copy-Item C:\Windows\System32\config\BCD-Template "$fake\Windows\System32\config"
 Invoke-Native { reg save HKLM\SYSTEM "$fake\Windows\System32\config\SYSTEM" }
 Set-Content "$fake\Program Files\App\app.txt" 'from the image'
+# Windows has very many files, and an image ends with an index of them. wimlib does not read that
+# index, so it closes the pipe before the end. With few files nobody notices
+foreach ($i in 0..39) {
+    $dir = New-Item -ItemType Directory "$fake\Program Files\Many\$i" -Force
+    foreach ($n in 0..999) { [IO.File]::WriteAllText("$dir\$n.txt", "$i $n") }
+}
 
 New-Item -ItemType Directory -Path 'C:\rb-files\me', 'C:\Program Files\rb-app' -Force | Out-Null
 Set-Content -LiteralPath 'C:\rb-files\me\letter.txt' 'my letter'
@@ -92,6 +98,7 @@ $w = ($parts | Where-Object { $_.Type -eq 'Basic' }).DriveLetter
 $s = 'V'
 Assert ((Get-Content "${w}:\rb-files\me\letter.txt") -eq 'my letter') 'personal files are back'
 Assert ((Get-Content "${w}:\Program Files\App\app.txt") -eq 'from the image') 'programs are back'
+Assert (@(Get-ChildItem "${w}:\Program Files\Many" -Recurse -File).Count -eq 40000 -and (Get-Content "${w}:\Program Files\Many\39\999.txt") -eq '39 999') 'an image with very many files is complete'
 Assert (-not (Test-Path "${w}:\Program Files\rb-app")) 'programs come from the image only'
 Assert (-not (Test-Path "${w}:\rustbackup-unfinished.json")) 'nothing is left unfinished'
 Assert (Test-Path "${s}:\EFI\Microsoft\Boot\BCD") 'the disk has a boot menu'
