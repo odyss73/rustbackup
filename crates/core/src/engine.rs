@@ -210,8 +210,12 @@ impl Engine {
     pub fn new(paths: Paths) -> Result<Arc<Self>> {
         platform::create_private_dir(&paths.data)?;
         let config = Config::load(&paths)?;
-        let history =
+        let mut history: History =
             std::fs::read(paths.history()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // Versions before 0.3.3 did not write down which job was cut off
+        if history.incomplete && history.unfinished.is_empty() {
+            history.unfinished.push(JobKind::Files);
+        }
         let shared = Shared { config, history, ..Default::default() };
         Ok(Arc::new(Self {
             paths,

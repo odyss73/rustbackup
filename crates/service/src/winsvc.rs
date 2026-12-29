@@ -1,7 +1,7 @@
 //! Glue to the Windows service manager.
 
 use anyhow::{Context, Result};
-use rustbackup_core::{engine::Engine, paths::Paths, SERVICE_NAME};
+use rustbackup_core::{config::Config, engine::Engine, legacy, paths::Paths, SERVICE_NAME};
 use std::ffi::{OsStr, OsString};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -93,6 +93,32 @@ pub fn install() -> Result<()> {
     s.start::<&OsStr>(&[]).context("Starting the service")?;
     println!("The service is installed and running.");
     Ok(())
+}
+
+/// The last step of the installer, for a new installation and for an update.
+pub fn setup() -> Result<()> {
+    let paths = Paths::system();
+    if legacy::dir().is_dir() {
+        if matches!(Config::load(&paths), Ok(None)) {
+            // Without them the panel asks for the settings
+            if let Err(e) = Engine::import_legacy(&paths, &legacy::dir()) {
+                eprintln!("The settings of LaptopBackup were not imported: {e:#}");
+            }
+        }
+        // rustbackup takes over. A job of the old task that runs right now is left to finish
+        let _ =
+            std::process::Command::new("schtasks.exe").args(["/Change", "/TN", "LaptopBackup", "/DISABLE"]).output();
+    }
+    let m = ServiceManager::local_computer(None::<&OsStr>, ServiceManagerAccess::CONNECT)?;
+    match m.open_service(SERVICE_NAME, ServiceAccess::START | ServiceAccess::QUERY_STATUS) {
+        Ok(s) => {
+            if s.query_status()?.current_state != ServiceState::Running {
+                s.start::<&OsStr>(&[]).context("Starting the service")?;
+            }
+            Ok(())
+        }
+        Err(_) => install(),
+    }
 }
 
 pub fn uninstall() -> Result<()> {

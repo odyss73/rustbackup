@@ -16,6 +16,8 @@ rustbackup-service - background backup service
 
   install                  register and start the service (administrator)
   uninstall                stop and remove the service (administrator)
+  setup                    for the installer: take over older settings, then install or
+                           start the service (administrator)
   import-laptopbackup      take over the settings of the LaptopBackup script
   foreground               run in this window, for development
 
@@ -64,6 +66,8 @@ fn dispatch(a: &[String]) -> Result<()> {
         Some("service") => winsvc::dispatch(),
         #[cfg(windows)]
         Some("install") => winsvc::install(),
+        #[cfg(windows)]
+        Some("setup") => winsvc::setup(),
         #[cfg(windows)]
         Some("uninstall") => winsvc::uninstall(),
         Some("import-laptopbackup") => {

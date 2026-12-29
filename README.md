@@ -35,16 +35,18 @@ Your backups are ordinary restic repositories, so you can open them without rust
 
 ## Install
 
-1. Download the zip from [Releases](https://github.com/odyss73/rustbackup/releases) and extract it.
-2. Run in PowerShell as administrator, in that folder:
-
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\install.ps1
-   ```
+1. Download **[rustbackup-setup.exe](https://github.com/odyss73/rustbackup/releases/latest/download/rustbackup-setup.exe)**.
+2. Double-click it and allow the changes when Windows asks.
 3. Open **rustbackup** from the Start menu and fill in the settings.
 
-The installer downloads restic and wimlib and verifies their checksums.
-`uninstall.ps1` removes the program and leaves your backups alone.
+Run a newer `rustbackup-setup.exe` to update. Your settings, history and backups stay.
+To remove the program, use **Settings > Apps** in Windows. The backups are left alone.
+
+The installer is not signed, so Windows may say that it protected your PC. Choose
+**More info**, then **Run anyway**. The checksum is on the
+[release page](https://github.com/odyss73/rustbackup/releases/latest).
+
+The green **Code** button on GitHub downloads the source code, which cannot be installed.
 
 **Keep the encryption password outside the PC as well. Without it nobody can open the backups.**
 
@@ -108,4 +110,4 @@ for how the parts fit together, and [CONTRIBUTING.md](CONTRIBUTING.md).
 ## License
 
 [MIT](LICENSE). restic and wimlib are separate programs with their own licenses and are
-downloaded during installation.
+included in the installer.
