@@ -376,3 +376,44 @@ fn without_automatic_backups_everything_waits_for_the_user() {
     let s = rig.wait("both jobs", |s| s.history.maintenance_ok.is_some() && s.phase == Phase::Idle);
     assert!(s.next_run.is_none() && s.history.unfinished.is_empty(), "{s:#?}");
 }
+
+/// The size of the image comes from what its processes read, which only Windows reports.
+#[cfg(windows)]
+#[test]
+fn an_image_reports_an_estimated_percentage() {
+    use rustbackup_core::restic::Restic;
+    use std::sync::atomic::AtomicBool;
+    let Some(rig) = Rig::new() else { return };
+    assert!(rig.plain_restic(PASSWORD, &["init", "--quiet"]));
+    for i in 0..60u64 {
+        noise(&rig.src().join(format!("f{i}")), 16 << 20, 0x9E37_79B9 + i);
+    }
+    let restic = Restic {
+        exe: rig.restic.clone(),
+        repository: rig.repo().to_string_lossy().into(),
+        password: PASSWORD.into(),
+        cache: rig.dir.path().join("cache"),
+        options: vec![],
+        remote: false,
+    };
+    // The one that was installed next to restic
+    let wimlib = PathBuf::from(std::env::var_os("RUSTBACKUP_TEST_RESTIC").unwrap())
+        .with_file_name("wimlib")
+        .join("wimlib-imagex.exe");
+    let mut a: Vec<std::ffi::OsString> =
+        ["backup", "--json", "--stdin-filename", "system.wim", "--stdin-from-command", "--"].map(Into::into).into();
+    a.extend([wimlib.into(), "capture".into(), rig.src().into(), "-".into(), "System".into()]);
+    a.extend(["--compress=none".into(), "--quiet".into()]);
+    let (mut seen, no) = (vec![], AtomicBool::new(false));
+    let o = restic
+        .run(JobKind::Image, &a, &rig.dir.path().join("logs"), &no, &no, |p| {
+            seen.push((p.percent, p.bytes_done, p.bytes_total, p.io_read))
+        })
+        .unwrap();
+    println!("{seen:?}");
+    assert_eq!(o.code, 0);
+    let (percent, _, total, _) = *seen.last().unwrap();
+    assert!(percent.is_some_and(|p| p > 60.0), "{percent:?}");
+    let real = 960u64 << 20;
+    assert!((real * 9 / 10..real * 3 / 2).contains(&total), "{total}");
+}

@@ -589,9 +589,15 @@ impl Engine {
         if cfg!(windows) {
             a.extend(args(&["--use-fs-snapshot", "--exclude-cloud-files"]));
         }
-        if !s.excludes.is_empty() {
+        let mut excludes = s.excludes.clone();
+        if cfg!(windows) {
+            // Links to apps of the Microsoft Store. Windows does not let other programs read
+            // them and makes them again with the app.
+            excludes.push(r"AppData\Local\Microsoft\WindowsApps".into());
+        }
+        if !excludes.is_empty() {
             let f = self.paths.data.join("excludes.txt");
-            write_atomic(&f, (s.excludes.join("\n") + "\n").as_bytes()).context("Writing the exclude list")?;
+            write_atomic(&f, (excludes.join("\n") + "\n").as_bytes()).context("Writing the exclude list")?;
             a.extend([OsString::from("--iexclude-file"), f.into()]);
         }
         a.push("--".into());

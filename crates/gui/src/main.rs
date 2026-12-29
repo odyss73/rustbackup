@@ -552,6 +552,9 @@ impl App {
                 _ if comparing => egui::ProgressBar::new(0.0)
                     .animate(true)
                     .text(l.t("Comparing with the last backup", "Συγκρίνει με το προηγούμενο backup")),
+                Some(v) if p.estimated => {
+                    egui::ProgressBar::new(v as f32 / 100.0).text(format!("{} {v:.0}%", l.t("about", "περίπου")))
+                }
                 Some(v) => egui::ProgressBar::new(v as f32 / 100.0).text(format!("{v:.1}%")),
                 None => egui::ProgressBar::new(0.0).animate(true),
             };
@@ -567,7 +570,9 @@ impl App {
                         _ => l.t("Data", "Δεδομένα"),
                     };
                     cell(name, format!("{} / {}", size(p.bytes_done), size(p.bytes_total)));
-                    cell(l.t("Files", "Αρχεία"), format!("{} / {}", count(p.files_done), count(p.files_total)));
+                    if j.kind != JobKind::Image {
+                        cell(l.t("Files", "Αρχεία"), format!("{} / {}", count(p.files_done), count(p.files_total)));
+                    }
                     ui.end_row();
                 }
                 let mut cell = |k: &str, v: String| {
@@ -615,11 +620,18 @@ impl App {
                     "Στέλνει μόνο όσα δεν έχουν αποθηκευτεί. Το σύνολο μεγαλώνει όσο μετράει τα αρχεία.",
                 ));
             }
-            if j.kind == JobKind::Image && p.bytes_done == 0 {
-                ui.weak(l.t(
-                    "Reading everything once before sending. 0 bytes is normal at this stage.",
-                    "Διαβάζει πρώτα τα πάντα μία φορά πριν στείλει. Τα 0 bytes είναι φυσιολογικά σε αυτή τη φάση.",
-                ));
+            if j.kind == JobKind::Image {
+                ui.weak(if p.bytes_done == 0 {
+                    l.t(
+                        "Step 1 of 2: reading Windows and the programs once. Nothing is sent yet.",
+                        "Βήμα 1 από 2: διαβάζει μία φορά τα Windows και τα προγράμματα. Δεν στέλνει ακόμα τίποτα.",
+                    )
+                } else {
+                    l.t(
+                        "Step 2 of 2: reading them again and sending what is not stored yet. Thousands of small files make it slow at times.",
+                        "Βήμα 2 από 2: τα ξαναδιαβάζει και στέλνει όσα δεν έχουν αποθηκευτεί. Τα χιλιάδες μικρά αρχεία το κάνουν κατά διαστήματα αργό.",
+                    )
+                });
             }
             if p.idle_seconds >= 300 {
                 let t = l.t("No progress for", "Καμία πρόοδος εδώ και");
