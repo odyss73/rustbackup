@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -178,7 +178,16 @@ impl Restic {
         c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = c.spawn().with_context(|| format!("Starting {}", self.exe.display()))?;
         // rclone belongs to the group, so that it never outlives restic
-        let group = Group::new(&child).inspect_err(|_| drop(child.kill()))?;
+        let group = match Group::new(&child) {
+            Ok(g) => Some(g),
+            // Windows refuses a program that has already ended, and a short command can be that fast
+            Err(_) if ends_within(&mut child, Duration::from_secs(1)) => None,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
         let read = |mut r: Box<dyn Read + Send>| {
             std::thread::spawn(move || {
                 let mut v = Vec::new();
@@ -193,7 +202,10 @@ impl Restic {
                 break s;
             }
             if self.rclone.is_some() && start.elapsed() > SHORT_LIMIT {
-                group.kill(&mut child);
+                match &group {
+                    Some(g) => g.kill(&mut child),
+                    None => drop(child.kill()),
+                }
                 let _ = child.wait();
                 bail!("The server stopped answering.");
             }
@@ -361,6 +373,17 @@ impl Restic {
     }
 }
 
+fn ends_within(child: &mut Child, limit: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
+            _ => return false,
+        }
+    }
+}
+
 /// restic does not know how large the image will be. wimlib reads everything once before the
 /// first byte arrives and then again to send it, so what was read until then is the size.
 /// `read`: now, while `io_read` in `p` is from the last tick.
@@ -453,6 +476,30 @@ mod tests {
         // 60 s window: from 60 000 to 100 000
         assert!((m.rate() - 666.6).abs() < 20.0, "{}", m.rate());
         assert_eq!(m.moved, t + Duration::from_secs(100));
+    }
+
+    #[test]
+    fn a_command_that_ends_at_once_is_not_an_error() {
+        let (exe, args) = if cfg!(windows) { ("cmd", ["/c", "exit 3"]) } else { ("sh", ["-c", "exit 3"]) };
+        let r = Restic {
+            exe: exe.into(),
+            repository: String::new(),
+            rclone: None,
+            password: String::new(),
+            cache: std::env::temp_dir(),
+            options: vec![],
+            remote: false,
+        };
+        for _ in 0..200 {
+            assert_eq!(r.output(&args).unwrap().0, 3);
+        }
+        // The case that is otherwise a matter of luck
+        let mut c = r.command().args(args).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let refused = Group::new(&c).is_err();
+        assert!(!refused || ends_within(&mut c, Duration::from_secs(1)));
+        println!("a group for an ended program is refused: {refused}");
+        let _ = c.wait();
     }
 
     #[test]
