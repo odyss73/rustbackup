@@ -1,0 +1,30 @@
+# Temporary, for this branch only
+name: Try
+on:
+  push:
+    branches: [storage-protocols-nfs]
+jobs:
+  nfs:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build -p rustbackup-service --release --locked
+      - shell: powershell
+        run: |
+          $app = "$env:ProgramFiles\rustbackup"; mkdir "$app\tools", t | Out-Null
+          copy target\release\rustbackup-service.exe $app
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_windows_amd64.zip -OutFile t\a.zip; Expand-Archive t\a.zip t\a
+          copy t\a\*.exe "$app\tools\restic.exe"
+          & "$app\rustbackup-service.exe" install
+          powershell -ExecutionPolicy Bypass -File scripts\protocol-test.ps1 -Nfs
+          $code = $LASTEXITCODE
+          Get-WindowsOptionalFeature -Online | Where-Object FeatureName -like '*NFS*' | Format-Table | Out-Host
+          Get-NfsShare | Format-List | Out-Host
+          Get-NfsSharePermission RBNFS | Format-List | Out-Host
+          Get-Service *nfs* | Out-Host
+          dir C:\rb-protocol-test\nfs -Recurse | Out-Host
+          cmd /c "net use \\127.0.0.1\RBNFS 2>&1 & dir \\127.0.0.1\RBNFS 2>&1 & mount -o anon \\127.0.0.1\RBNFS X: 2>&1 & mount & echo hi > X:\t.txt & dir X:\ & umount X:"
+          Get-Content "$env:ProgramData\rustbackup\logs\*.log" -Tail 30
+          exit $code
