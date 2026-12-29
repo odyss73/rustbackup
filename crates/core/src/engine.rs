@@ -62,11 +62,12 @@ pub struct Engine {
 /// The first job that is due, in order of importance.
 fn due(now: DateTime<Local>, s: &Settings, h: &History) -> Option<JobKind> {
     let older = |t: Option<DateTime<Local>>, d: Days| t.is_none_or(|t| now - t >= d);
-    if older(h.files_ok, Days::hours(s.interval_hours.into())) {
+    let cut = |k| h.unfinished.contains(&k);
+    if cut(JobKind::Files) || older(h.files_ok, Days::hours(s.interval_hours.into())) {
         Some(JobKind::Files)
-    } else if s.system_image && older(h.image_ok, Days::days(s.system_image_days.into())) {
+    } else if s.system_image && (cut(JobKind::Image) || older(h.image_ok, Days::days(s.system_image_days.into()))) {
         Some(JobKind::Image)
-    } else if older(h.maintenance_ok, Days::days(s.retention.every_days.into())) {
+    } else if cut(JobKind::Maintenance) || older(h.maintenance_ok, Days::days(s.retention.every_days.into())) {
         Some(JobKind::Maintenance)
     } else {
         None
@@ -270,7 +271,7 @@ impl Engine {
                 None if waiting => None,
                 None => due(now, &config.settings, &s.history).map(Work::Scheduled),
             };
-            if work.is_none() && !matches!(s.phase, Phase::Paused | Phase::LoginFailed) && !waiting {
+            if work.is_none() && !s.history.paused && !s.history.login_failed && !waiting {
                 s.phase = Phase::Idle;
             }
             (config, work)
@@ -315,7 +316,10 @@ impl Engine {
         drop(s);
         let text = match result {
             Ok(()) => {
-                self.update_history(|h| h.last_error = None);
+                self.update_history(|h| {
+                    h.last_error = None;
+                    h.unfinished.retain(|k| *k != kind);
+                });
                 return true;
             }
             Err(Failure::Cancelled) => return true,
@@ -404,6 +408,13 @@ impl Engine {
             }
         }
 
+        if kind != JobKind::Restore {
+            self.update_history(|h| {
+                if !h.unfinished.contains(&kind) {
+                    h.unfinished.push(kind);
+                }
+            });
+        }
         self.lock().phase = Phase::Running;
         self.lock().job = Some(Job { kind, started: Local::now(), progress: Progress::default() });
         let _awake = if config.settings.keep_awake { KeepAwake::new() } else { None };

@@ -161,6 +161,33 @@ fn an_interrupted_backup_continues() {
 }
 
 #[test]
+fn resume_continues_a_backup_that_was_not_due_yet() {
+    let Some(rig) = Rig::new() else { return };
+    rig.configure(Some(PASSWORD));
+    fs::write(rig.src().join("a"), "a").unwrap();
+    let first = rig.wait("first backups", |s| s.history.maintenance_ok.is_some() && s.phase == Phase::Idle);
+    assert!(first.history.unfinished.is_empty());
+
+    rig.ok(Request::Pause);
+    rig.wait("pause without a job", |s| s.phase == Phase::Paused);
+    rig.ok(Request::Resume);
+    rig.wait("idle after the pause", |s| s.phase == Phase::Idle);
+
+    for i in 0..60u64 {
+        noise(&rig.src().join(format!("f{i}")), 16 << 20, 0x9E37_79B9 + i);
+    }
+    let data = rig.repo().join("data");
+    rig.ok(Request::BackupNow { kind: JobKind::Files });
+    rig.wait("some data", |_| size(&data) > 200 << 20);
+    rig.ok(Request::Pause);
+    let s = rig.wait("pause", |s| s.phase == Phase::Paused && s.job.is_none());
+    assert_eq!((&s.history.unfinished[..], s.history.files_ok), (&[JobKind::Files][..], first.history.files_ok));
+    rig.ok(Request::Resume);
+    let s = rig.wait("completion", |s| s.phase == Phase::Idle && s.history.files_ok > first.history.files_ok);
+    assert!(s.history.unfinished.is_empty() && s.history.last_error.is_none(), "{s:#?}");
+}
+
+#[test]
 fn maintenance_keeps_files_and_image_of_the_same_day() {
     let Some(rig) = Rig::new() else { return };
     fs::write(rig.src().join("a"), "1").unwrap();

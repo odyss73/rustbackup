@@ -69,6 +69,8 @@ pub struct History {
     pub maintenance_ok: Option<DateTime<Local>>,
     /// A run was cut off, so stored data may not be indexed yet.
     pub incomplete: bool,
+    /// Started and not completed yet. These run again without waiting for their usual time.
+    pub unfinished: Vec<JobKind>,
     pub paused: bool,
     pub login_failed: bool,
     pub last_error: Option<String>,
