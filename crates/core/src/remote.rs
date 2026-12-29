@@ -115,6 +115,8 @@ impl Remote {
     fn environment(&self, c: &mut Command) {
         clean_env(c, "RCLONE_");
         c.env("RCLONE_CONFIG", if cfg!(windows) { "NUL" } else { "/dev/null" });
+        // A connection that says nothing for this long is dead, and rclone opens another one
+        c.env("RCLONE_CONTIMEOUT", "15s").env("RCLONE_TIMEOUT", "60s");
         c.envs(self.env.iter().map(|(k, v)| (k, v)));
     }
 
@@ -131,7 +133,7 @@ impl Remote {
         let mut c = Command::new(&self.exe);
         self.environment(&mut c);
         // One try each: a NAS may block a computer after a few wrong logins
-        c.args(["--retries", "1", "--low-level-retries", "1", "--contimeout", "15s", "--timeout", "60s"]);
+        c.args(["--retries", "1", "--low-level-retries", "1"]);
         c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         platform::prepare(&mut c);
         let mut child = c.spawn().with_context(|| format!("Starting {}", self.exe.display()))?;

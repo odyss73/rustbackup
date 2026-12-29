@@ -25,6 +25,8 @@ pub const STALL: Duration = Duration::from_secs(300);
 const LOG_EVERY: Duration = Duration::from_secs(300);
 /// A held file backup or image keeps its shadow copy, which needs more space the longer it stays.
 const MAX_HOLD: Duration = Duration::from_secs(8 * 3600);
+/// For short commands over rclone. A Windows share has the limits of Windows.
+const SHORT_LIMIT: Duration = Duration::from_secs(600);
 const WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
@@ -172,8 +174,33 @@ impl Restic {
 
     /// Short commands: returns the exit code, stdout and stderr.
     pub fn output(&self, args: &[&str]) -> Result<(i32, Vec<u8>, String)> {
-        let o = self.command().args(args).output().with_context(|| format!("Starting {}", self.exe.display()))?;
-        Ok((o.status.code().unwrap_or(-1), o.stdout, String::from_utf8_lossy(&o.stderr).trim().to_string()))
+        let mut c = self.command();
+        c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = c.spawn().with_context(|| format!("Starting {}", self.exe.display()))?;
+        // rclone belongs to the group, so that it never outlives restic
+        let group = Group::new(&child).inspect_err(|_| drop(child.kill()))?;
+        let read = |mut r: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut v = Vec::new();
+                let _ = r.read_to_end(&mut v);
+                v
+            })
+        };
+        let (out, err) = (read(Box::new(child.stdout.take().unwrap())), read(Box::new(child.stderr.take().unwrap())));
+        let start = Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait()? {
+                break s;
+            }
+            if self.rclone.is_some() && start.elapsed() > SHORT_LIMIT {
+                group.kill(&mut child);
+                let _ = child.wait();
+                bail!("The server stopped answering.");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+        Ok((status.code().unwrap_or(-1), out, String::from_utf8_lossy(&err).trim().to_string()))
     }
 
     /// The id of the key that belongs to the password.

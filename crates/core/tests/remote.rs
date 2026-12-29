@@ -18,16 +18,18 @@ const LOGIN: &str = "NAS \"\u{3ba}\u{3c9}\u{3b4}\" $1'";
 const PASSWORD: &str = "correct horse battery";
 const FOLDER: &str = "PC-1";
 
-const FTPS_SERVER: &str = "
+const FTP_SERVER: &str = "
 import sys
 from pyftpdlib.authorizers import DummyAuthorizer
-from pyftpdlib.handlers import TLS_FTPHandler as H
+from pyftpdlib.handlers import FTPHandler, TLS_FTPHandler
 from pyftpdlib.servers import FTPServer
-port, root, cert, key, user, password = sys.argv[1:]
+port, root, user, password, *cert = sys.argv[1:]
+H = TLS_FTPHandler if cert else FTPHandler
 H.authorizer = DummyAuthorizer()
 H.authorizer.add_user(user, password, root, perm='elradfmwMT')
-H.certfile, H.keyfile = cert, key
-H.tls_control_required = H.tls_data_required = True
+if cert:
+    H.certfile, H.keyfile = cert
+    H.tls_control_required = H.tls_data_required = True
 FTPServer(('127.0.0.1', int(port)), H).serve_forever()
 ";
 
@@ -103,6 +105,19 @@ impl Rig {
     }
     fn serve(&self, what: &str, more: &[&str]) -> Server {
         Server::start(&self.rclone, what, self.port, &self.path("server"), more)
+    }
+    /// The FTP server of rclone does not encrypt the way clients expect, and lists nothing on Windows.
+    fn serve_ftp(&self, certificate: &[&str]) -> Option<Server> {
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let found = Command::new(python).args(["-c", "import pyftpdlib.handlers as h; h.TLS_FTPHandler"]).output();
+        if !found.is_ok_and(|o| o.status.success()) {
+            eprintln!("skipped: Python has no pyftpdlib with TLS");
+            return None;
+        }
+        let mut c = Command::new(python);
+        c.args(["-c", FTP_SERVER, &self.port.to_string(), &self.path("server").to_string_lossy(), USER, LOGIN]);
+        c.args(certificate);
+        Some(Server::wait(c, self.port))
     }
     fn settings(&self, protocol: Protocol) -> Settings {
         Settings {
@@ -230,24 +245,15 @@ fn sftp() {
 #[test]
 fn ftp() {
     let Some(rig) = Rig::new() else { return };
-    let _server = rig.serve("ftp", &[]);
+    let Some(_server) = rig.serve_ftp(&[]) else { return };
     rig.everything(rig.settings(Protocol::Ftp));
 }
 
 #[test]
 fn ftps() {
     let Some(rig) = Rig::new() else { return };
-    // The server of rclone does not encrypt the way clients expect
-    let python = if cfg!(windows) { "python" } else { "python3" };
-    let found = Command::new(python).args(["-c", "import pyftpdlib.handlers as h; h.TLS_FTPHandler"]).output();
-    if !found.is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: Python has no pyftpdlib with TLS");
-        return;
-    }
     let Some((cert, key)) = rig.certificate() else { return };
-    let mut c = Command::new(python);
-    c.args(["-c", FTPS_SERVER, &rig.port.to_string(), &rig.path("server").to_string_lossy(), &cert, &key, USER, LOGIN]);
-    let _server = Server::wait(c, rig.port);
+    let Some(_server) = rig.serve_ftp(&[&cert, &key]) else { return };
     rig.with_certificate(Protocol::Ftps);
 }
 
@@ -296,7 +302,8 @@ fn interrupted(what: &str, p: Protocol) {
         fs::write(rig.path("src").join(format!("f{i}")), v).unwrap();
     }
     let total = 60 << 20 << 4;
-    let _server = rig.serve(what, &[]);
+    let server = if what == "ftp" { rig.serve_ftp(&[]) } else { Some(rig.serve(what, &[])) };
+    let Some(_server) = server else { return };
     rig.configure(&rig.settings(p), Some(LOGIN)).unwrap();
     rig.ok(Request::BackupNow { kind: JobKind::Files });
     let data = rig.path("server/Back up").join(FOLDER).join("data");
