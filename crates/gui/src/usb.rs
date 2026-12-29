@@ -363,8 +363,8 @@ fn show_run(ui: &mut egui::Ui, l: Lang, r: &Run) -> bool {
                 }
                 if !r.skipped.is_empty() {
                     let t = l.t(
-                        "These drivers did not fit into the start of the stick:",
-                        "Αυτοί οι drivers δεν μπήκαν στην εκκίνηση του USB:",
+                        "The stick works, but these drivers were left out:",
+                        "Το USB λειτουργεί, αλλά αυτοί οι drivers έμειναν έξω:",
                     );
                     ui.colored_label(WARN, format!("{t} {}", r.skipped.join(", ")));
                 }

@@ -28,6 +28,10 @@ function Report($Values) {
     $json = ConvertTo-Json $Values -Compress -Depth 4
     # Plain ASCII, so that the code page of the console does not matter
     $json = [regex]::Replace($json, '[^ -~]', { param($c) '\u{0:x4}' -f [int]$c.Value[0] })
+    # What happened stays readable after the window is closed
+    if ($json -notmatch '"percent"' -and (Test-Path -LiteralPath $Work)) {
+        try { Add-Content -LiteralPath (Join-Path $Work 'usb.log') -Value "$(Get-Date -Format s) $json" -Encoding ASCII } catch { }
+    }
     # When the panel is gone, the work still has to end properly
     try { [Console]::Out.WriteLine($json) } catch { }
 }
@@ -57,8 +61,19 @@ function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
 
 function Copy-Tree([string]$From, [string]$To, [switch]$Mirror) {
     $mode = if ($Mirror) { '/MIR' } else { '/E' }
-    & robocopy.exe $From $To $mode /R:2 /W:2 /NFL /NDL /NJH /NJS /NP | Out-Null
-    if ($LASTEXITCODE -ge 8) { throw "Copying $From to $To failed." }
+    for ($try = 1; ; $try++) {
+        # Without the attributes: a stick with FAT32 cannot keep all of them
+        $said = @(& robocopy.exe $From $To $mode /COPY:DT /DCOPY:D /R:2 /W:2 /NFL /NDL /NJH /NJS /NP | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+        if ($LASTEXITCODE -lt 8) { return }
+        if ($try -eq 3) { break }
+        # A stick or a network that was away for a moment gets time to come back
+        Start-Sleep -Seconds 5
+    }
+    # "2026/12/29 18:20:01 ERROR 21 (0x00000015) Copying File ...", and the next line explains the number
+    $at = -1
+    for ($i = 0; $i -lt $said.Count; $i++) { if ($said[$i] -match '\(0x[0-9A-Fa-f]{8}\)') { $at = $i } }
+    $cause = if ($at -ge 0) { ($said[$at..[Math]::Min($at + 1, $said.Count - 1)] -join ' ') -replace '^[\d/]+ [\d:]+ ', '' } else { ($said | Select-Object -Last 2) -join ' ' }
+    throw "Copying $From to $To failed. $cause"
 }
 
 function Invoke-Dism([string[]]$Arguments) {
@@ -70,8 +85,9 @@ function Invoke-Dism([string[]]$Arguments) {
     if ($LASTEXITCODE -ne 0) { throw "DISM failed: $(($said | Select-Object -Last 4) -join ' ')" }
 }
 
-# Copies the given folders one by one and shows how much of them is done
-function Copy-Folders($Folders, [scriptblock]$Target) {
+# Copies the given folders one by one and shows how much of them is done. With $Drive, one that
+# cannot be copied is left out, as long as that drive is still there
+function Copy-Folders($Folders, [scriptblock]$Target, [string]$Drive) {
     $list = @($Folders | ForEach-Object {
         @{ path = $_; bytes = [long](Get-ChildItem -LiteralPath $_ -Recurse -File -Force | Measure-Object Length -Sum).Sum }
     })
@@ -82,7 +98,14 @@ function Copy-Folders($Folders, [scriptblock]$Target) {
         # "name.inf_amd64_0123456789abcdef"
         $name = (Split-Path $f.path -Leaf) -replace '_amd64_.*$', ''
         Report @{ item = $name; done = $i; total = $list.Count; bytes = $bytes; bytes_total = $total }
-        Copy-Tree $f.path (& $Target $f.path)
+        try { Copy-Tree $f.path (& $Target $f.path) }
+        catch {
+            if (-not $Drive) { throw }
+            if (-not (Test-Path -LiteralPath "${Drive}rustbackup-usb.tag")) { throw "The USB stick disconnected while it was written. $($_.Exception.Message)" }
+            Report @{ skipped = $name; reason = "$($_.Exception.Message)" }
+            # Half a driver is of no use
+            Remove-Item -LiteralPath (& $Target $f.path) -Recurse -Force -ErrorAction SilentlyContinue
+        }
         $i++; $bytes += $f.bytes
     }
 }
@@ -95,7 +118,7 @@ function Get-Class([string]$Folder) {
 }
 
 # Large, and not needed to start a PC. Windows finds them itself afterwards
-$TooLarge = 'Display', 'MEDIA', 'Extension', 'SoftwareComponent', 'Printer', 'PrintQueue', 'Camera', 'Image'
+$TooLarge = 'Display', 'MEDIA', 'AudioProcessingObject', 'ComputeAccelerator', 'Extension', 'SoftwareComponent', 'Printer', 'PrintQueue', 'Camera', 'Image'
 function Get-NeededFolders([string]$Root) {
     @(Get-ChildItem -LiteralPath $Root -Directory | Where-Object { $TooLarge -notcontains (Get-Class $_.FullName) } | ForEach-Object { $_.FullName })
 }
@@ -368,15 +391,20 @@ function Write-Stick($Stick, [string]$Drivers) {
     Copy-Item -LiteralPath "$boot\DVD\EFI\boot.sdi" -Destination "${u}boot\boot.sdi" -Force
     if (Test-Path -LiteralPath "$boot\Fonts") { Copy-Item -LiteralPath "$boot\Fonts" -Destination "${u}EFI\Microsoft\Boot" -Recurse -Force }
     Copy-File $Wim "${u}sources\boot.wim"
-    Start-Step 'stick-drivers'
-    Copy-Folders @(Get-ChildItem -LiteralPath $Drivers -Directory | Get-ChildItem -Directory | ForEach-Object { $_.FullName }) {
-        param($p) "${u}restore-kit\drivers" + $p.Substring($Drivers.TrimEnd('\').Length)
-    }
-    Copy-Tree $Drivers "${u}restore-kit\drivers"
     Set-Content -LiteralPath "${u}rustbackup-usb.tag" -Value 'rustbackup restore USB' -Encoding ASCII
     $bcd = Join-Path $Work 'BCD'
     New-BootMenu $bcd
     Copy-Item -LiteralPath $bcd -Destination "${u}EFI\Microsoft\Boot\BCD" -Force
+    # The stick can start a PC from here on. Its network and disk drivers are in boot.wim too
+    Start-Step 'stick-drivers'
+    Copy-Folders @(Get-ChildItem -LiteralPath $Drivers -Directory | Get-ChildItem -Directory | ForEach-Object { $_.FullName }) {
+        param($p) "${u}restore-kit\drivers" + $p.Substring($Drivers.TrimEnd('\').Length)
+    } $u
+    foreach ($pc in Get-ChildItem -LiteralPath $Drivers -Directory) {
+        $dest = "${u}restore-kit\drivers\$($pc.Name)"
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        Get-ChildItem -LiteralPath $pc.FullName -File | Copy-Item -Destination $dest -Force
+    }
 
     Start-Step 'stick-check'
     if ((Get-Sum $Wim) -ne (Get-Sum "${u}sources\boot.wim")) {
@@ -432,6 +460,7 @@ try {
         # A program that ended without giving the lock back does not hold it any more
         try { $mine = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $mine = $true }
         if (-not $mine) { throw 'This is already running in another window. Wait until it ends.' }
+        Remove-Item -LiteralPath (Join-Path $Work 'usb.log') -Force -ErrorAction SilentlyContinue
         New-Item -ItemType Directory -Path $Work -Force | Out-Null
         if ($ExportDrivers) {
             Start-Step 'connect'

@@ -36,7 +36,7 @@ Assert ($no.code -eq 1 -and $no.reports[-1].error -match 'Nothing was erased') '
 $saved = Invoke-Script '-ExportDrivers'
 Assert-Steps $saved 4
 Assert ($saved.reports[-1].drivers -gt 0) 'drivers were saved'
-$large = 'Display', 'MEDIA', 'Extension', 'SoftwareComponent', 'Printer', 'PrintQueue', 'Camera', 'Image'
+$large = 'Display', 'MEDIA', 'AudioProcessingObject', 'ComputeAccelerator', 'Extension', 'SoftwareComponent', 'Printer', 'PrintQueue', 'Camera', 'Image'
 $there = (Get-ChildItem "$root\share\restore-kit\drivers" -Recurse -Filter *.inf).Name
 foreach ($d in Get-WindowsDriver -Online) {
     $name = Split-Path $d.OriginalFileName -Leaf
@@ -91,6 +91,18 @@ if ($LASTEXITCODE -ne 0) { throw 'capture failed' }
 $iso = Invoke-Script '-TestRecovery'
 Assert ($iso.code -eq 0 -and (Get-FileHash $found).Hash -eq $sum) 'it is found in an opened Windows ISO'
 
+# Drivers of another PC: one that FAT32 cannot hold, a good one and one for sound
+$old = "$root\share\restore-kit\drivers\OLDPC"
+foreach ($d in @('big', 'System'), @('good', 'System'), @('sound', 'AudioProcessingObject')) {
+    $dir = New-Item -ItemType Directory "$old\$($d[0]).inf_amd64_0123456789abcdef" -Force
+    Set-Content "$dir\$($d[0]).inf" '[Version]', "Class = $($d[1])"
+}
+Set-Content "$old\computer.json" '{"computer":"OLDPC","model":"Old"}'
+$big = "$old\big.inf_amd64_0123456789abcdef\big.sys"
+Set-Content $big ''
+fsutil sparse setflag $big | Out-Null
+$f = [IO.File]::OpenWrite($big); $f.SetLength(4200MB); $f.Dispose()
+
 # The stick itself is made from that one
 $made = Invoke-Script '-TestDisk', "$disk"
 Assert-Steps $made 12
@@ -98,6 +110,12 @@ Assert (@($made.reports | Where-Object { $null -ne $_.percent }).Count -ge 6) 't
 subst S: /d
 if ($had) { Move-Item "$root\real.wim" $real }
 $u = (Get-Partition -DiskNumber $disk | Where-Object { [int][char]$_.DriveLetter }).DriveLetter
+$skipped = @($made.reports | Where-Object { $_.skipped -eq 'big.inf' })
+Assert ($skipped.Count -eq 1 -and $skipped[0].reason -match '\(0x[0-9A-F]{8}\)') 'a driver that cannot be copied is left out, with the cause'
+$kit = "${u}:\restore-kit\drivers\OLDPC"
+Assert ((Test-Path "$kit\good.inf_amd64_0123456789abcdef\good.inf") -and (Test-Path "$kit\computer.json")) 'the next driver is there'
+Assert (-not (Test-Path "$kit\sound.inf_amd64_0123456789abcdef")) 'sound is left out'
+Assert (Select-String "$env:ProgramData\rustbackup\usb\usb.log" -Pattern 'big.inf' -Quiet) 'the log keeps the cause'
 foreach ($f in 'EFI\Boot\bootx64.efi', 'EFI\Microsoft\Boot\BCD', 'boot\boot.sdi', 'sources\boot.wim', 'rustbackup-usb.tag', "restore-kit\drivers\$env:COMPUTERNAME\computer.json") {
     Assert (Test-Path "${u}:\$f") $f
 }
