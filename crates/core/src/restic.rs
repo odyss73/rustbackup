@@ -306,6 +306,9 @@ impl Restic {
                 io.add(now, read);
                 p.io_read_per_second = io.rate();
             }
+            if kind == JobKind::Image {
+                estimate(&mut p);
+            }
             p.bytes_per_second = bytes.rate();
             let left = p.bytes_total.saturating_sub(p.bytes_done);
             p.eta_seconds =
@@ -328,6 +331,19 @@ impl Restic {
     }
 }
 
+/// restic does not know how large the image will be. wimlib reads everything once before the
+/// first byte arrives and then again to send it, so what was read until then is the size.
+fn estimate(p: &mut Progress) {
+    if !p.estimated {
+        let Some(read) = p.io_read.filter(|_| p.bytes_done > 0 && p.bytes_total == 0) else { return };
+        p.estimated = true;
+        p.bytes_total = read;
+    }
+    p.bytes_total = p.bytes_total.max(p.bytes_done);
+    // The end itself comes when restic says so
+    p.percent = Some((p.bytes_done as f64 / p.bytes_total.max(1) as f64 * 100.0).min(99.0));
+}
+
 fn apply(m: Message, p: &mut Progress, last_error: &mut Option<String>, log: &impl Fn(&str)) {
     match m {
         Message::Status {
@@ -342,10 +358,12 @@ fn apply(m: Message, p: &mut Progress, last_error: &mut Option<String>, log: &im
             bytes_skipped,
             current_files,
         } => {
-            p.percent = (total_bytes > 0).then_some((percent_done * 100.0).clamp(0.0, 100.0));
+            if !p.estimated {
+                p.percent = (total_bytes > 0).then_some((percent_done * 100.0).clamp(0.0, 100.0));
+                p.bytes_total = total_bytes;
+            }
             p.files_total = total_files;
             p.files_done = files_done + files_restored + files_skipped;
-            p.bytes_total = total_bytes;
             p.bytes_done = bytes_done + bytes_restored + bytes_skipped;
             p.current = current_files;
         }
@@ -403,6 +421,27 @@ mod tests {
         // 60 s window: from 60 000 to 100 000
         assert!((m.rate() - 666.6).abs() < 20.0, "{}", m.rate());
         assert_eq!(m.moved, t + Duration::from_secs(100));
+    }
+
+    #[test]
+    fn the_first_pass_tells_the_size_of_the_image() {
+        let status = |done: u64| {
+            serde_json::from_str(&format!(r#"{{"message_type":"status","total_files":1,"bytes_done":{done}}}"#))
+                .unwrap()
+        };
+        let mut p = Progress { io_read: Some(700), ..Default::default() };
+        estimate(&mut p);
+        assert!(!p.estimated && p.percent.is_none(), "still reading for the first time");
+        p.io_read = Some(1000);
+        apply(status(10), &mut p, &mut None, &|_| {});
+        estimate(&mut p);
+        p.io_read = Some(2000);
+        apply(status(500), &mut p, &mut None, &|_| {});
+        estimate(&mut p);
+        assert_eq!((p.estimated, p.bytes_total, p.percent), (true, 1000, Some(50.0)));
+        apply(status(1200), &mut p, &mut None, &|_| {});
+        estimate(&mut p);
+        assert_eq!((p.bytes_total, p.percent), (1200, Some(99.0)));
     }
 
     #[test]
