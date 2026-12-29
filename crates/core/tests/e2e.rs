@@ -38,6 +38,14 @@ impl Rig {
         let thread = Some(std::thread::spawn(move || e.run()));
         Some(Self { dir, engine, restic, thread })
     }
+    fn restart(&mut self) {
+        self.engine.shutdown();
+        self.thread.take().unwrap().join().unwrap();
+        let paths = Paths { data: self.dir.path().join("data"), tools: self.dir.path().join("tools") };
+        self.engine = Engine::new(paths).unwrap();
+        let e = self.engine.clone();
+        self.thread = Some(std::thread::spawn(move || e.run()));
+    }
     fn src(&self) -> PathBuf {
         self.dir.path().join("src")
     }
@@ -137,7 +145,7 @@ fn backs_up_maintains_and_restores() {
 
 #[test]
 fn an_interrupted_backup_continues() {
-    let Some(rig) = Rig::new() else { return };
+    let Some(mut rig) = Rig::new() else { return };
     let mut total = 0;
     for i in 0..60u64 {
         noise(&rig.src().join(format!("f{i}")), 16 << 20, 0x9E37_79B9 + i);
@@ -148,7 +156,16 @@ fn an_interrupted_backup_continues() {
     let data = rig.repo().join("data");
     rig.wait("some data", |_| data.is_dir() && size(&data) > total / 4);
     rig.ok(Request::Pause);
-    let s = rig.wait("pause", |s| s.phase == Phase::Paused && s.job.is_none());
+    let s = rig.wait("pause", |s| s.phase == Phase::Paused);
+    assert!(s.job.is_some_and(|j| j.progress.held));
+    // Paused in place: nothing moves
+    sleep(Duration::from_secs(1));
+    let held = size(&data);
+    sleep(Duration::from_secs(2));
+    assert_eq!(size(&data), held);
+    // The computer is switched off meanwhile
+    rig.restart();
+    let s = rig.wait("pause after the restart", |s| s.phase == Phase::Paused && s.job.is_none());
     assert!(s.history.incomplete && s.history.files_ok.is_none(), "the backup ended before the pause: {s:#?}");
     let before = size(&data);
     rig.ok(Request::Resume);
@@ -180,9 +197,13 @@ fn resume_continues_a_backup_that_was_not_due_yet() {
     rig.ok(Request::BackupNow { kind: JobKind::Files });
     rig.wait("some data", |_| size(&data) > 200 << 20);
     rig.ok(Request::Pause);
-    let s = rig.wait("pause", |s| s.phase == Phase::Paused && s.job.is_none());
+    let s = rig.wait("pause", |s| s.phase == Phase::Paused);
+    let started = s.job.expect("the job is held").started;
+    sleep(Duration::from_secs(2));
     assert_eq!((&s.history.unfinished[..], s.history.files_ok), (&[JobKind::Files][..], first.history.files_ok));
     rig.ok(Request::Resume);
+    let s = rig.wait("the same job", |s| s.phase == Phase::Running);
+    assert_eq!(s.job.unwrap().started, started, "it started again instead of continuing");
     let s = rig.wait("completion", |s| s.phase == Phase::Idle && s.history.files_ok > first.history.files_ok);
     assert!(s.history.unfinished.is_empty() && s.history.last_error.is_none(), "{s:#?}");
 }

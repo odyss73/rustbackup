@@ -52,6 +52,8 @@ pub struct Progress {
     /// Seconds without any progress at all.
     pub idle_seconds: u64,
     pub disk_priority: Option<u32>,
+    /// Paused in place. It continues from this very point.
+    pub held: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

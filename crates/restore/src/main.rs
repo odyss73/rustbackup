@@ -452,12 +452,19 @@ impl App {
         loop {
             println!("\nRestoring the files. After an interruption, start from the USB stick again to continue.");
             let mut last = Instant::now() - Duration::from_secs(1);
-            let r = restic.run(JobKind::Restore, &args, &target.join(LOGS), &AtomicBool::new(false), |p| {
-                if last.elapsed() >= Duration::from_millis(900) {
-                    last = Instant::now();
-                    ui::progress(&describe(p));
-                }
-            });
+            let r = restic.run(
+                JobKind::Restore,
+                &args,
+                &target.join(LOGS),
+                &AtomicBool::new(false),
+                &AtomicBool::new(false),
+                |p| {
+                    if last.elapsed() >= Duration::from_millis(900) {
+                        last = Instant::now();
+                        ui::progress(&describe(p));
+                    }
+                },
+            );
             println!();
             match r {
                 Ok(o) if o.code == 0 => break,

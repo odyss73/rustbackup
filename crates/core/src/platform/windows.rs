@@ -35,6 +35,12 @@ use windows_sys::Win32::System::Power::*;
 use windows_sys::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION;
 use windows_sys::Win32::System::Threading::*;
 
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtSuspendProcess(process: HANDLE) -> i32;
+    fn NtResumeProcess(process: HANDLE) -> i32;
+}
+
 pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -209,6 +215,47 @@ impl Group {
             )
         };
         (rc >= 0).then_some(v)
+    }
+
+    fn each_process(&self, f: unsafe extern "system" fn(HANDLE) -> i32) -> bool {
+        #[repr(C)]
+        struct Ids {
+            assigned: u32,
+            listed: u32,
+            ids: [usize; 64],
+        }
+        // SAFETY: the buffer has the documented layout, and each handle is closed once
+        unsafe {
+            let mut l: Ids = zeroed();
+            let size = size_of::<Ids>() as u32;
+            let class = JobObjectBasicProcessIdList;
+            if QueryInformationJobObject(self.0 .0, class, &mut l as *mut _ as _, size, null_mut()) == 0 {
+                return false;
+            }
+            let mut all = l.listed > 0;
+            for id in &l.ids[..(l.listed as usize).min(l.ids.len())] {
+                let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, *id as u32);
+                if h.is_null() {
+                    all = false;
+                    continue;
+                }
+                let h = Handle(h);
+                all &= f(h.0) >= 0;
+            }
+            all
+        }
+    }
+
+    /// Freezes all processes of the group where they are.
+    pub fn suspend(&self) -> bool {
+        let ok = self.each_process(NtSuspendProcess);
+        if !ok {
+            self.resume();
+        }
+        ok
+    }
+    pub fn resume(&self) {
+        self.each_process(NtResumeProcess);
     }
 
     pub fn kill(&self, _: &mut Child) {

@@ -174,7 +174,7 @@ impl App {
             match e {
                 Event::Status(s) => {
                     let back = matches!(self.status, Some(Err(_))) && s.is_ok();
-                    let running = s.as_ref().is_ok_and(|s| s.job.is_some());
+                    let running = s.as_ref().is_ok_and(|s| s.job.as_ref().is_some_and(|j| !j.progress.held));
                     let want = s.as_ref().is_ok_and(|s| s.keep_display_on) && running;
                     if want != self.awake {
                         self.awake = want;
@@ -406,8 +406,8 @@ impl App {
                 } else if busy {
                     let b = ui.button(l.t("Pause", "Παύση"));
                     if b.on_hover_text(l.t(
-                        "It continues later from what is already stored.",
-                        "Συνεχίζει αργότερα από όσα έχουν αποθηκευτεί.",
+                        "It stops here and continues from the same point.",
+                        "Σταματά εδώ και συνεχίζει από το ίδιο σημείο.",
                     ))
                     .clicked()
                     {
@@ -428,7 +428,7 @@ impl App {
         if let Some(j) = &s.job {
             let p = &j.progress;
             // restic first fetches the file list of the last backup, which takes long on a slow connection
-            let comparing = j.kind == JobKind::Files && s.history.files_ok.is_some() && p.bytes_done == 0;
+            let comparing = !p.held && j.kind == JobKind::Files && s.history.files_ok.is_some() && p.bytes_done == 0;
             let bar = match p.percent {
                 _ if comparing => egui::ProgressBar::new(0.0)
                     .animate(true)
@@ -480,7 +480,12 @@ impl App {
                     ui.end_row();
                 }
             });
-            if comparing {
+            if p.held {
+                ui.weak(l.t(
+                    "Resume continues from this point. After a shutdown, a change of network or 8 hours, files are checked again from the start, but what is already stored is not sent again.",
+                    "Η Συνέχεια προχωρά από αυτό το σημείο. Μετά από τερματισμό, αλλαγή δικτύου ή 8 ώρες, ο έλεγχος των αρχείων γίνεται ξανά από την αρχή, αλλά όσα έχουν αποθηκευτεί δεν ξαναστέλνονται.",
+                ));
+            } else if comparing {
                 ui.weak(l.t(
                     "It is not starting over. It fetches the list of files that are already stored, which can take long away from home.",
                     "Δεν ξαναρχίζει από την αρχή. Φέρνει τη λίστα με όσα έχουν ήδη αποθηκευτεί, και εκτός σπιτιού αυτό μπορεί να αργήσει.",

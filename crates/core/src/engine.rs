@@ -45,6 +45,8 @@ struct Shared {
     history: History,
     phase: Phase,
     job: Option<Job>,
+    /// How the running job reaches the repository.
+    access: Option<Access>,
     requested: Option<Work>,
     retry_after: Option<DateTime<Local>>,
     nas_online: Option<bool>,
@@ -56,6 +58,8 @@ pub struct Engine {
     shared: Mutex<Shared>,
     wake: Condvar,
     cancel: AtomicBool,
+    /// Freezes the running job.
+    hold: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -214,6 +218,7 @@ impl Engine {
             shared: Mutex::new(shared),
             wake: Condvar::new(),
             cancel: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         }))
     }
@@ -257,6 +262,7 @@ impl Engine {
                 s.phase = Phase::NeedsSetup;
                 return false;
             };
+            self.hold.store(false, Ordering::Relaxed);
             let waiting = s.retry_after.is_some_and(|t| now < t);
             let work = match s.requested.take() {
                 Some(w) => Some(w),
@@ -308,6 +314,7 @@ impl Engine {
             Work::Scheduled(k) => *k,
             Work::Restore(_) => JobKind::Restore,
         };
+        self.lock().access = Some(access.clone());
         let result = self.execute(&config, &access, &work, kind);
         let mut s = self.lock();
         s.job = None;
@@ -417,7 +424,6 @@ impl Engine {
         }
         self.lock().phase = Phase::Running;
         self.lock().job = Some(Job { kind, started: Local::now(), progress: Progress::default() });
-        let _awake = if config.settings.keep_awake { KeepAwake::new() } else { None };
         self.connect(config, access)?;
         if let Access::Route(r) = access {
             logs::write(&self.paths.logs(), kind, &format!("The NAS is not on this network. Using {}.", r.name));
@@ -481,9 +487,40 @@ impl Engine {
         Ok(())
     }
 
+    /// Lets a held job go on, or ends it when the way to the NAS has changed meanwhile.
+    /// Then it starts again over the new one.
+    fn resume(&self) {
+        let (config, access) = {
+            let s = self.lock();
+            if !s.job.as_ref().is_some_and(|j| j.progress.held) {
+                self.hold.store(false, Ordering::Relaxed);
+                return;
+            }
+            (s.config.clone(), s.access.clone())
+        };
+        let same = match (config.map(|c| reach(&c)), access) {
+            (Some(Access::Direct), Some(Access::Direct)) => true,
+            (Some(Access::Route(a)), Some(Access::Route(b))) => a == b,
+            _ => false,
+        };
+        if same {
+            self.hold.store(false, Ordering::Relaxed);
+        } else {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn supervise(&self, r: &Restic, kind: JobKind, a: &[OsString]) -> Result<Outcome, Failure> {
         let mut last_space = Instant::now();
-        let o = r.run(kind, a, &self.paths.logs(), &self.cancel, |p| {
+        let keep_awake = self.lock().config.as_ref().is_some_and(|c| c.settings.keep_awake);
+        let mut awake = keep_awake.then(KeepAwake::new).flatten();
+        let o = r.run(kind, a, &self.paths.logs(), &self.cancel, &self.hold, |p| {
+            // A paused job must not keep the computer awake
+            if p.held {
+                awake = None;
+            } else if keep_awake && awake.is_none() {
+                awake = KeepAwake::new();
+            }
             if let Some(j) = &mut self.lock().job {
                 j.progress = p.clone();
             }
@@ -636,7 +673,7 @@ impl Engine {
         let settings = s.config.as_ref().map(|c| &c.settings);
         Status {
             version: crate::VERSION.into(),
-            phase: s.phase,
+            phase: if s.job.as_ref().is_some_and(|j| j.progress.held) { Phase::Paused } else { s.phase },
             job: s.job.clone(),
             history: s.history.clone(),
             next_run: settings.and_then(|c| next_run(c, &s.history)),
@@ -688,12 +725,15 @@ impl Engine {
                 Response::Ok
             }
             Request::Pause => {
-                self.update_history(|h| h.paused = true);
-                self.cancel.store(true, Ordering::Relaxed);
+                self.update_history(|h| {
+                    h.paused = true;
+                    self.hold.store(true, Ordering::Relaxed);
+                });
                 self.nudge();
                 Response::Ok
             }
             Request::Resume => {
+                self.resume();
                 self.update_history(|h| h.paused = false);
                 self.lock().retry_after = None;
                 self.nudge();

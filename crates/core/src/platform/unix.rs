@@ -38,6 +38,15 @@ impl Group {
     pub fn disk_priority(&self, _: &Child) -> Option<u32> {
         None
     }
+    /// Freezes all processes of the group where they are.
+    pub fn suspend(&self) -> bool {
+        // SAFETY: as in `kill`
+        unsafe { libc::kill(-self.0, libc::SIGSTOP) == 0 }
+    }
+    pub fn resume(&self) {
+        // SAFETY: as in `kill`
+        unsafe { libc::kill(-self.0, libc::SIGCONT) };
+    }
     pub fn kill(&self, _: &mut Child) {
         // SAFETY: signals the process group that `prepare` created for this child
         unsafe { libc::kill(-self.0, libc::SIGKILL) };

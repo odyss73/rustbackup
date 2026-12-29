@@ -22,6 +22,8 @@ pub const EXIT_WRONG_PASSWORD: i32 = 12;
 /// A stalled job is reported after this long without progress.
 pub const STALL: Duration = Duration::from_secs(300);
 const LOG_EVERY: Duration = Duration::from_secs(300);
+/// A held file backup or image keeps its shadow copy, which needs more space the longer it stays.
+const MAX_HOLD: Duration = Duration::from_secs(8 * 3600);
 const WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
@@ -92,6 +94,11 @@ struct Meter {
 impl Meter {
     fn new(now: Instant) -> Self {
         Self { samples: VecDeque::from([(now, 0)]), last: 0, moved: now }
+    }
+    /// Forgets the time that passed while the job was held.
+    fn restart(&mut self, now: Instant) {
+        self.samples = VecDeque::from([(now, self.last)]);
+        self.moved = now;
     }
     fn add(&mut self, now: Instant, value: u64) {
         if value != self.last {
@@ -177,12 +184,15 @@ impl Restic {
     }
 
     /// Runs a long command, reporting progress until it ends or `cancel` is set.
+    /// While `hold` is set, its processes are frozen. restic is made for computers that
+    /// sleep, so it renews its lock and its connections afterwards.
     pub fn run(
         &self,
         kind: JobKind,
         args: &[OsString],
         logs: &Path,
         cancel: &AtomicBool,
+        hold: &AtomicBool,
         mut report: impl FnMut(&Progress),
     ) -> Result<Outcome> {
         let log = |t: &str| crate::logs::write(logs, kind, t);
@@ -212,6 +222,7 @@ impl Restic {
         let (mut next_tick, mut next_log) = (start, start + LOG_EVERY);
         let (mut cancelled, mut stalled) = (false, false);
         let mut last_error = None;
+        let mut held: Option<Instant> = None;
 
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
@@ -235,6 +246,41 @@ impl Restic {
                 group.kill(&mut child);
             }
             let now = Instant::now();
+            match held {
+                None if hold.load(Ordering::Relaxed) && !cancelled => {
+                    // Windows gives up a shadow copy that is being made while its owner is frozen
+                    let snapshot = matches!(kind, JobKind::Files | JobKind::Image)
+                        && p.files_total == 0
+                        && now - start < Duration::from_secs(120);
+                    if !snapshot && group.suspend() {
+                        held = Some(now);
+                        p.held = true;
+                        p.bytes_per_second = 0.0;
+                        p.io_read_per_second = 0.0;
+                        log("Paused.");
+                        report(&p);
+                    } else {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                Some(since) if !cancelled => {
+                    if !hold.load(Ordering::Relaxed) {
+                        group.resume();
+                        held = None;
+                        p.held = false;
+                        bytes.restart(now);
+                        io.restart(now);
+                        log("Continuing from the same point.");
+                        report(&p);
+                    } else if now - since >= MAX_HOLD {
+                        log("Paused for too long.");
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             if now < next_tick {
                 continue;
             }
