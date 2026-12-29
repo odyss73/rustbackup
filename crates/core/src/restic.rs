@@ -130,8 +130,12 @@ pub struct Outcome {
     pub code: i32,
     pub cancelled: bool,
     pub errors: u64,
+    /// "path: cause" of each, up to a limit.
+    pub messages: Vec<String>,
     pub last_error: Option<String>,
 }
+
+const MAX_MESSAGES: usize = 10_000;
 
 enum Event {
     Out(String),
@@ -277,17 +281,17 @@ impl Restic {
         let (mut bytes, mut io) = (Meter::new(start), Meter::new(start));
         let (mut next_tick, mut next_log) = (start, start + LOG_EVERY);
         let (mut cancelled, mut stalled) = (false, false);
-        let mut last_error = None;
+        let (mut last_error, mut messages) = (None, Vec::new());
         let mut held: Option<Instant> = None;
 
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Event::Out(line)) => match serde_json::from_str::<Message>(&line) {
-                    Ok(m) => apply(m, &mut p, &mut last_error, &log),
+                    Ok(m) => apply(m, &mut p, &mut last_error, &mut messages, &log),
                     Err(_) => log(&line),
                 },
                 Ok(Event::Err(line)) => match serde_json::from_str::<Message>(&line) {
-                    Ok(m) => apply(m, &mut p, &mut last_error, &log),
+                    Ok(m) => apply(m, &mut p, &mut last_error, &mut messages, &log),
                     Err(_) => {
                         log(&line);
                         last_error = Some(line);
@@ -369,7 +373,7 @@ impl Restic {
         }
         let status = child.wait()?;
         report(&p);
-        Ok(Outcome { code: status.code().unwrap_or(-1), cancelled, errors: p.errors, last_error })
+        Ok(Outcome { code: status.code().unwrap_or(-1), cancelled, errors: p.errors, messages, last_error })
     }
 }
 
@@ -399,7 +403,13 @@ fn estimate(p: &mut Progress, read: Option<u64>) {
     p.percent = Some((p.bytes_done as f64 / p.bytes_total.max(1) as f64 * 100.0).min(99.0));
 }
 
-fn apply(m: Message, p: &mut Progress, last_error: &mut Option<String>, log: &impl Fn(&str)) {
+fn apply(
+    m: Message,
+    p: &mut Progress,
+    last_error: &mut Option<String>,
+    messages: &mut Vec<String>,
+    log: &impl Fn(&str),
+) {
     match m {
         Message::Status {
             percent_done,
@@ -426,6 +436,9 @@ fn apply(m: Message, p: &mut Progress, last_error: &mut Option<String>, log: &im
             p.errors += 1;
             let text = format!("{item}: {}", error.message);
             log(&format!("ERROR {text}"));
+            if messages.len() < MAX_MESSAGES {
+                messages.push(text.clone());
+            }
             *last_error = Some(text);
         }
         Message::ExitError { message } => {
@@ -511,12 +524,12 @@ mod tests {
         let mut p = Progress { io_read: Some(700), ..Default::default() };
         estimate(&mut p, Some(800));
         assert!(!p.estimated && p.percent.is_none(), "still reading for the first time");
-        apply(status(100), &mut p, &mut None, &|_| {});
+        apply(status(100), &mut p, &mut None, &mut vec![], &|_| {});
         estimate(&mut p, Some(1200));
-        apply(status(500), &mut p, &mut None, &|_| {});
+        apply(status(500), &mut p, &mut None, &mut vec![], &|_| {});
         estimate(&mut p, None);
         assert_eq!((p.estimated, p.bytes_total, p.percent), (true, 1000, Some(50.0)));
-        apply(status(1200), &mut p, &mut None, &|_| {});
+        apply(status(1200), &mut p, &mut None, &mut vec![], &|_| {});
         estimate(&mut p, None);
         assert_eq!((p.bytes_total, p.percent), (1200, Some(99.0)));
     }
@@ -531,10 +544,10 @@ mod tests {
         let mut p = Progress::default();
         let mut e = None;
         let line = r#"{"message_type":"status","percent_done":0.25,"total_files":8,"files_done":2,"total_bytes":400,"bytes_done":100,"current_files":["/a"]}"#;
-        apply(serde_json::from_str(line).unwrap(), &mut p, &mut e, &|_| {});
+        apply(serde_json::from_str(line).unwrap(), &mut p, &mut e, &mut vec![], &|_| {});
         assert_eq!((p.percent, p.files_done, p.bytes_done), (Some(25.0), 2, 100));
         let line = r#"{"message_type":"error","error":{"message":"denied"},"during":"archival","item":"/b"}"#;
-        apply(serde_json::from_str(line).unwrap(), &mut p, &mut e, &|_| {});
+        apply(serde_json::from_str(line).unwrap(), &mut p, &mut e, &mut vec![], &|_| {});
         assert_eq!((p.errors, e.as_deref()), (1, Some("/b: denied")));
     }
 }

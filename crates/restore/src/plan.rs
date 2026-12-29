@@ -128,6 +128,19 @@ pub fn files_args(snapshot: &str, target: &Path) -> Vec<OsString> {
     a
 }
 
+/// True when the content is back and only a date, an attribute or a permission is not. restic
+/// says so for every link whose target does not exist, for example.
+pub fn only_details(error: &str) -> bool {
+    const DETAILS: [&str; 5] = [
+        "error restoring creation time for",
+        "error restoring file attributes for",
+        "error restoring security descriptor for",
+        "set EA failed",
+        "failed to restore timestamp",
+    ];
+    DETAILS.iter().any(|d| error.contains(d))
+}
+
 pub fn partition_script(disk: u32, efi: char, windows: char) -> String {
     [
         &format!("select disk {disk}"),
@@ -248,6 +261,13 @@ mod tests {
         assert_eq!(tagged(&all, "system").iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
         assert_eq!(letters(&all[2]), ['C', 'D']);
         assert!(letters(&all[0]).is_empty());
+    }
+
+    #[test]
+    fn a_lost_date_is_not_a_lost_file() {
+        assert!(only_details(r"\Users\me\link: error restoring creation time for: W:\Users\me\link : not found"));
+        assert!(!only_details(r"\Users\me\a.txt: Access is denied."));
+        assert!(!only_details(r"\Users\me\link: symlink D:\x W:\Users\me\link: A privilege is not held."));
     }
 
     #[test]

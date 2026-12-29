@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 const MARK: &str = "rustbackup-usb.tag";
 const CACHE: &str = "rustbackup-cache";
 const LOGS: &str = "rustbackup-restore-logs";
+const NOT_RESTORED: &str = "not-restored.txt";
 
 fn main() {
     os::use_utf8();
@@ -513,35 +514,40 @@ impl App {
     fn files(&self, store: &Storage, restic: &Restic, u: &Unfinished, windows: char) -> Result<()> {
         let target = root(windows);
         let args = plan::files_args(&u.files, &target);
+        let logs = target.join(LOGS);
+        // Links in the files point to C:. Where that is missing, restic cannot tell a link to a
+        // folder from one to a file, and makes the wrong kind
+        let _c = if self.pe { os::alias('C', windows) } else { None };
         loop {
+            let _ = std::fs::remove_file(logs.join(NOT_RESTORED));
             println!("\nRestoring the files. After an interruption, start from the USB stick again to continue.");
             let start = Instant::now();
             let mut last = start - Duration::from_secs(1);
-            let r = restic.run(
-                JobKind::Restore,
-                &args,
-                &target.join(LOGS),
-                &AtomicBool::new(false),
-                &AtomicBool::new(false),
-                |p| {
-                    if last.elapsed() >= Duration::from_millis(900) {
-                        last = Instant::now();
-                        ui::progress(&describe(p, start.elapsed()));
-                    }
-                },
-            );
+            let r = restic.run(JobKind::Restore, &args, &logs, &AtomicBool::new(false), &AtomicBool::new(false), |p| {
+                if last.elapsed() >= Duration::from_millis(900) {
+                    last = Instant::now();
+                    ui::progress(&describe(p, start.elapsed()));
+                }
+            });
             println!();
             match r {
                 Ok(o) if o.code == 0 => break,
                 Ok(o) => {
-                    println!("restic ended with code {} and {} errors.", o.code, o.errors);
-                    if let Some(e) = o.last_error {
-                        println!("The last one: {e}");
+                    let (details, missing): (Vec<_>, Vec<_>) = o.messages.iter().partition(|e| plan::only_details(e));
+                    if missing.is_empty() && !details.is_empty() && details.len() as u64 == o.errors {
+                        println!("All files are back. A date or a permission could not be set on {}:", details.len());
+                        list_errors(&logs, &details);
+                        break;
+                    }
+                    if missing.is_empty() {
+                        println!("{}", o.last_error.unwrap_or_else(|| format!("restic ended with code {}.", o.code)));
+                    } else {
+                        println!("These {} were not restored:", missing.len());
+                        list_errors(&logs, &missing);
                     }
                 }
                 Err(e) => println!("{e:#}"),
             }
-            println!("Details are in {}.", target.join(LOGS).display());
             println!("Trying again keeps what is already back and fetches only the rest.");
             match ui::ask("Enter = try again, F = finish without the missing files")?.to_ascii_lowercase().as_str() {
                 "f" => break,
@@ -680,6 +686,21 @@ fn free_letters() -> Result<(char, char)> {
     let used = os::letters_in_use();
     let mut free = ('F'..='W').rev().filter(|c| !used.contains(c));
     free.next().zip(free.next()).map(|(w, e)| (e, w)).context("There are not enough free drive letters.")
+}
+
+/// The first few on the screen, and all of them in a file on the restored drive.
+fn list_errors(logs: &Path, errors: &[&String]) {
+    const SHOWN: usize = 12;
+    for e in errors.iter().take(SHOWN) {
+        println!("  {}", e.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    if errors.len() > SHOWN {
+        println!("  and {} more", errors.len() - SHOWN);
+    }
+    let text: String = errors.iter().map(|e| format!("{e}\r\n")).collect();
+    if std::fs::write(logs.join(NOT_RESTORED), text).is_ok() {
+        println!("The whole list will be in C:\\{LOGS}\\{NOT_RESTORED} of the restored Windows.");
+    }
 }
 
 const READING: &str = "Reading the backup";

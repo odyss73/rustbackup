@@ -8,7 +8,9 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Storage::FileSystem::{BusTypeUsb, GetLogicalDrives, FILE_SHARE_READ, FILE_SHARE_WRITE};
+use windows_sys::Win32::Storage::FileSystem::{
+    BusTypeUsb, DefineDosDeviceW, GetLogicalDrives, DDD_REMOVE_DEFINITION, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::Ioctl::*;
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -141,4 +143,28 @@ pub fn letters_in_use() -> Vec<char> {
     // SAFETY: no arguments
     let mask = unsafe { GetLogicalDrives() };
     (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i) as char).collect()
+}
+
+/// A second letter for a drive, as `subst` makes it. It is gone when dropped.
+pub struct Alias(char);
+
+pub fn alias(letter: char, of: char) -> Option<Alias> {
+    if letters_in_use().contains(&letter) {
+        return None;
+    }
+    let (name, target) = (wide(&format!("{letter}:")), wide(&format!("{of}:\\")));
+    // SAFETY: two live strings that end with a zero
+    let ok = unsafe { DefineDosDeviceW(0, name.as_ptr(), target.as_ptr()) };
+    (ok != 0).then_some(Alias(letter))
+}
+impl Drop for Alias {
+    fn drop(&mut self) {
+        let name = wide(&format!("{}:", self.0));
+        // SAFETY: a live string that ends with a zero; without a target the newest one is removed
+        unsafe { DefineDosDeviceW(DDD_REMOVE_DEFINITION, name.as_ptr(), std::ptr::null()) };
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
 }

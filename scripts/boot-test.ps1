@@ -90,6 +90,12 @@ if (-not [int][char]$part.DriveLetter) { $part | Add-PartitionAccessPath -Assign
 $w = $part.DriveLetter
 if ((Get-Content "${w}:\rb-files\me\letter.txt") -ne 'my letter') { throw 'The files were not restored.' }
 if ((Get-Content "${w}:\Program Files\App\app.txt") -ne 'from the image') { throw 'The programs were not restored.' }
+# Drive C does not exist in the recovery system, where a link to a folder on it is made
+$link = Get-Item -LiteralPath "${w}:\rb-files\to-folder" -Force
+if (-not ($link.Attributes -band [IO.FileAttributes]::Directory) -or "$($link.Target)" -notmatch 'rb-files.me$') { throw 'The link to a folder became another kind of link.' }
+$errors = @(Get-Content "${w}:\rustbackup-restore-logs\not-restored.txt")
+$errors | Out-Host
+if ($errors.Count -ne 1 -or $errors[0] -notmatch 'to-nothing') { throw 'Only the dead link may be named.' }
 if (Test-Path "${w}:\rustbackup-unfinished.json") { throw 'The restore did not end.' }
 Dismount-DiskImage -ImagePath "$root\pc-copy.vhdx" | Out-Null
 Write-Host 'Boot test OK'

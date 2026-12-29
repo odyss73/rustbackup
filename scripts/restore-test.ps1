@@ -45,6 +45,9 @@ foreach ($i in 0..39) {
 New-Item -ItemType Directory -Path 'C:\rb-files\me', 'C:\Program Files\rb-app' -Force | Out-Null
 Set-Content -LiteralPath 'C:\rb-files\me\letter.txt' 'my letter'
 Set-Content -LiteralPath 'C:\Program Files\rb-app\app.txt' 'from the file backup'
+# Links, as programs and their caches make them: to a folder, and to nothing any more
+New-Item -ItemType SymbolicLink -Path 'C:\rb-files\to-folder' -Target 'C:\rb-files\me' | Out-Null
+cmd /c 'mklink C:\rb-files\to-nothing C:\rb-files\gone' | Out-Null
 
 $passwords = @{ 'restic' = 'first computer password'; 'laptop2' = 'second computer password' }
 foreach ($pc in $passwords.Keys) {
@@ -90,6 +93,7 @@ Assert ((Get-Disk -Number $disk).PartitionStyle -eq 'RAW') 'and leaves the disk 
 
 $r = Invoke-Restore ($start + @("$disk", "ERASE $disk", ''))
 Assert ($r.Code -eq 0 -and $r.Text -match 'The restore is complete') 'the restore ends well'
+Assert ($r.Text -match 'All files are back' -and $r.Text -match 'to-nothing') 'a dead link is named and does not stop the restore'
 Assert ($r.Text -match '1\. TOWER') 'the list shows the name of the computer'
 
 $parts = Get-Partition -DiskNumber $disk
