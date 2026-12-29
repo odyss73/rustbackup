@@ -9,6 +9,7 @@ pub mod logs;
 pub mod paths;
 pub mod platform;
 pub mod proto;
+pub mod remote;
 pub mod restic;
 pub mod restore_kit;
 pub mod route;

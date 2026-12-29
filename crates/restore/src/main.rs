@@ -10,11 +10,13 @@ mod ui;
 use anyhow::{anyhow, bail, Context, Result};
 use os::Disk;
 use plan::{Repository, StickConfig, Unfinished, UNFINISHED};
-use rustbackup_core::config::Nas;
+use rustbackup_core::config::{Nas, Protocol};
 use rustbackup_core::engine::{TAG_FILES, TAG_IMAGE};
 use rustbackup_core::platform::{self, ShareError};
 use rustbackup_core::proto::{JobKind, Progress, Snapshot};
+use rustbackup_core::remote::Remote;
 use rustbackup_core::restic::Restic;
+use rustbackup_core::restore_kit::Storage;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -99,16 +101,16 @@ impl App {
         let unfinished = self.find_unfinished()?;
         let store = self.storage()?;
         if let Some((letter, u)) = unfinished {
-            let repo = Repository { root: store.clone(), folder: u.repository.clone(), name: u.computer.clone() };
-            let mut opened = self.open(&repo)?;
+            let repo = Repository { folder: u.repository.clone(), name: u.computer.clone() };
+            let mut opened = self.open(&store, &repo)?;
             opened.restic.cache = root(letter).join(CACHE);
-            self.files(&opened.restic, &u, letter)?;
+            self.files(&store, &opened.restic, &u, letter)?;
             finished(&[]);
             return Ok(());
         }
 
         let repo = self.pick_computer(&store)?;
-        let opened = self.open(&repo)?;
+        let opened = self.open(&store, &repo)?;
         let image = pick_backup("Windows and programs", &plan::tagged(&opened.snapshots, TAG_IMAGE))?;
         let Some(image) = image else {
             bail!(
@@ -169,10 +171,14 @@ impl App {
         std::fs::write(root(windows).join(UNFINISHED), serde_json::to_vec_pretty(&u)?)?;
         let mut restic = opened.restic;
         restic.cache = root(windows).join(CACHE);
-        self.files(&restic, &u, windows)?;
+        self.files(&store, &restic, &u, windows)?;
         let other: Vec<_> = plan::letters(&files).into_iter().filter(|c| *c != 'C').collect();
         finished(&other);
         Ok(())
+    }
+
+    fn tool(&self, name: &str) -> PathBuf {
+        self.here.join(if cfg!(windows) { format!("{name}.exe") } else { name.into() })
     }
 
     // ---------- finding the backups ----------
@@ -198,15 +204,24 @@ impl App {
     }
 
     /// The share or drive that holds the repositories of all computers.
-    fn storage(&self) -> Result<PathBuf> {
+    fn storage(&self) -> Result<Storage> {
         ui::title("Where the backups are");
         let Some(mut nas) = self.stick_config().nas else { return self.local_storage() };
+        if nas.protocol == Protocol::Nfs {
+            println!("This system cannot use NFS. The same folder can be opened as a Windows share or with SFTP,");
+            println!("if you turn that on in the settings of the NAS.");
+            let sftp = ui::choose("1 = Windows share, 2 = SFTP", 2, Some(1))? == 1;
+            nas.protocol = if sftp { Protocol::Sftp } else { Protocol::Smb };
+            nas.share = ui::ask(if sftp { "Folder on the NAS" } else { "Name of the share" })?;
+            nas.user = ui::ask("NAS user")?;
+        }
         loop {
-            println!("NAS: {}   share: {}   user: {}", nas.host, nas.share, nas.user);
-            if !reachable(&nas.host) {
+            let p = nas.protocol;
+            println!("NAS: {} ({})   folder: {}   user: {}", nas.host, p.name(), nas.share, nas.user);
+            if !reachable(&nas) {
                 self.load_network_drivers();
             }
-            while !reachable(&nas.host) {
+            while !reachable(&nas) {
                 println!("\nThe NAS does not answer. Is the network cable connected?");
                 let a = ui::ask("Enter = try again, W = Wi-Fi, A = other NAS address, D = a connected drive")?;
                 match a.to_ascii_lowercase().as_str() {
@@ -225,46 +240,86 @@ impl App {
                 }
             }
             println!("The NAS answers.");
-            if let Some(p) = login(&mut nas)? {
+            if let Some(p) = self.login(&mut nas)? {
                 return Ok(p);
             }
         }
     }
 
+    /// `None` asks for the address again. Three wrong passwords in a row could make a NAS
+    /// block this PC, so the user decides about each further try.
+    fn login(&self, nas: &mut Nas) -> Result<Option<Storage>> {
+        let mut show = false;
+        loop {
+            let password = ui::ask_hidden(&format!("Password of NAS user {}", nas.user), show)?;
+            let tried = if nas.protocol.is_folder() {
+                platform::connect_share(nas, &password).map(|()| Storage::Folder(nas.root().into()))
+            } else {
+                if nas.protocol == Protocol::Sftp && nas.host_key.is_none() {
+                    nas.host_key = Some(rustbackup_core::remote::host_key(&nas.host, nas.port())?);
+                }
+                let r = Remote::new(self.tool("rclone"), nas, &password, &std::env::temp_dir())?;
+                r.check().map(|()| Storage::Remote(r))
+            };
+            match tried {
+                Ok(s) => return Ok(Some(s)),
+                Err(ShareError::Login(e)) => {
+                    println!("{e}");
+                    println!("Many wrong passwords can make the NAS block this PC for a while.");
+                    let user = ui::ask(&format!("NAS user (Enter = {})", nas.user))?;
+                    if !user.is_empty() {
+                        nas.user = user;
+                    }
+                    println!("The keyboard may use another language here than in Windows.");
+                    show = ui::yes("Show the password while you type?", true)?;
+                }
+                Err(ShareError::Other(e)) => {
+                    println!("{e}");
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
     /// After a cut connection Windows usually reconnects by itself; this only waits for it.
-    fn storage_again(&self, store: &Path) -> Result<()> {
+    fn storage_again(&self, store: &Storage) -> Result<()> {
         for _ in 0..12 {
-            if std::fs::read_dir(store).is_ok() {
+            let answers = match store {
+                Storage::Folder(p) => std::fs::read_dir(p).is_ok(),
+                Storage::Remote(r) => r.check().is_ok(),
+            };
+            if answers {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_secs(5));
         }
-        bail!("{} still does not answer.", store.display())
+        bail!("The storage still does not answer.")
     }
 
-    fn local_storage(&self) -> Result<PathBuf> {
+    fn local_storage(&self) -> Result<Storage> {
+        let drive = |l| Storage::Folder(root(l));
         let found: Vec<_> =
-            os::letters_in_use().into_iter().filter(|l| !plan::find_repositories(&root(*l)).is_empty()).collect();
+            os::letters_in_use().into_iter().filter(|l| !plan::find_repositories(&drive(*l)).is_empty()).collect();
         match found[..] {
             [] => bail!("No backup was found on the connected drives."),
             [one] => {
                 println!("Backups found on drive {one}:");
-                Ok(root(one))
+                Ok(drive(one))
             }
             _ => {
                 for (i, l) in found.iter().enumerate() {
                     println!("  {}. drive {l}:", i + 1);
                 }
-                Ok(root(found[ui::choose("Which drive holds the backups?", found.len(), None)?]))
+                Ok(drive(found[ui::choose("Which drive holds the backups?", found.len(), None)?]))
             }
         }
     }
 
-    fn pick_computer(&self, store: &Path) -> Result<Repository> {
+    fn pick_computer(&self, store: &Storage) -> Result<Repository> {
         ui::title("Which computer do you want to restore?");
         let mut list = plan::find_repositories(store);
         if list.is_empty() {
-            bail!("No backups were found in {}.", store.display());
+            bail!("No backups were found there.");
         }
         for (i, r) in list.iter().enumerate() {
             println!("  {}. {}", i + 1, r.name);
@@ -273,8 +328,7 @@ impl App {
         Ok(list.swap_remove(ui::choose("Computer", n, (n == 1).then_some(1))?))
     }
 
-    fn open(&self, repo: &Repository) -> Result<Opened> {
-        let exe = |n: &str| self.here.join(if cfg!(windows) { format!("{n}.exe") } else { n.into() });
+    fn open(&self, store: &Storage, repo: &Repository) -> Result<Opened> {
         let mut show = false;
         loop {
             let password = ui::ask_hidden(&format!("\nEncryption password of {}", repo.name), show)?;
@@ -282,8 +336,9 @@ impl App {
                 bail!("No password was given.");
             }
             let restic = Restic {
-                exe: exe("restic"),
-                repository: repo.path().to_string_lossy().into_owned(),
+                exe: self.tool("restic"),
+                repository: store.repository(&repo.folder),
+                rclone: store.remote().cloned(),
                 password,
                 cache: std::env::temp_dir().join(CACHE),
                 options: vec![],
@@ -341,8 +396,12 @@ impl App {
     }
 
     /// Drivers matter only when Windows moves to other hardware than it was saved on.
-    fn pick_drivers(&self, store: &Path) -> Result<Option<plan::DriverSet>> {
-        let mut sets = plan::driver_sets(store);
+    /// Those on the stick are used where Windows cannot read the storage as a folder.
+    fn pick_drivers(&self, store: &Storage) -> Result<Option<plan::DriverSet>> {
+        let mut sets = match store {
+            Storage::Folder(p) => plan::driver_sets(p),
+            Storage::Remote(_) => vec![],
+        };
         if sets.is_empty() {
             sets = os::letters_in_use()
                 .into_iter()
@@ -446,7 +505,7 @@ impl App {
         r
     }
 
-    fn files(&self, restic: &Restic, u: &Unfinished, windows: char) -> Result<()> {
+    fn files(&self, store: &Storage, restic: &Restic, u: &Unfinished, windows: char) -> Result<()> {
         let target = root(windows);
         let args = plan::files_args(&u.files, &target);
         loop {
@@ -481,8 +540,7 @@ impl App {
             match ui::ask("Enter = try again, F = finish without the missing files")?.to_ascii_lowercase().as_str() {
                 "f" => break,
                 _ => {
-                    let store = Path::new(&restic.repository).to_path_buf();
-                    if let Err(e) = self.storage_again(&store) {
+                    if let Err(e) = self.storage_again(store) {
                         println!("{e:#}");
                     }
                 }
@@ -532,42 +590,16 @@ fn network_infs(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn reachable(host: &str) -> bool {
+fn reachable(nas: &Nas) -> bool {
     let until = Instant::now() + Duration::from_secs(20);
     loop {
-        let ok = (host, 445)
+        let ok = (nas.host.as_str(), nas.port())
             .to_socket_addrs()
             .is_ok_and(|mut a| a.any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok()));
         if ok || Instant::now() > until {
             return ok;
         }
         std::thread::sleep(Duration::from_secs(1));
-    }
-}
-
-/// `None` asks for the address again. Three wrong passwords in a row could make a NAS
-/// block this PC, so the user decides about each further try.
-fn login(nas: &mut Nas) -> Result<Option<PathBuf>> {
-    let mut show = false;
-    loop {
-        let password = ui::ask_hidden(&format!("Password of NAS user {}", nas.user), show)?;
-        match platform::connect_share(nas, &password) {
-            Ok(()) => return Ok(Some(nas.root().into())),
-            Err(ShareError::Login(e)) => {
-                println!("{e}");
-                println!("Many wrong passwords can make the NAS block this PC for a while.");
-                let user = ui::ask(&format!("NAS user (Enter = {})", nas.user))?;
-                if !user.is_empty() {
-                    nas.user = user;
-                }
-                println!("The keyboard may use another language here than in Windows.");
-                show = ui::yes("Show the password while you type?", true)?;
-            }
-            Err(ShareError::Other(e)) => {
-                println!("{e}");
-                return Ok(None);
-            }
-        }
     }
 }
 

@@ -36,7 +36,7 @@ Assert ((Get-Service rustbackup).Status -eq 'Running') 'the service runs'
 Start-Sleep -Seconds 2
 $s = (& $svc status) -join "`n" | ConvertFrom-Json
 Assert ((Get-Entry).DisplayVersion -eq $s.version) "Windows lists version $($s.version)"
-foreach ($f in 'rustbackup.exe', 'rustbackup-restore.exe', 'restore-usb.ps1', 'tools\restic.exe', 'tools\wimlib\wimlib-imagex.exe') {
+foreach ($f in 'rustbackup.exe', 'rustbackup-restore.exe', 'restore-usb.ps1', 'tools\restic.exe', 'tools\rclone.exe', 'tools\wimlib\wimlib-imagex.exe') {
     Assert (Test-Path "$app\$f") $f
 }
 Assert (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\rustbackup.lnk") 'the Start menu entry'

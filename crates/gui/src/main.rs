@@ -7,7 +7,7 @@ mod os;
 use chrono::{DateTime, Local, TimeZone};
 use client::{Client, Event, RouteAction, RouteEvent};
 use eframe::egui::{self, Align, Color32, Layout, RichText, TextEdit};
-use rustbackup_core::config::{Nas, Settings};
+use rustbackup_core::config::{Nas, Protocol, Settings};
 use rustbackup_core::proto::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -116,7 +116,11 @@ impl Lang {
 struct Form {
     s: Settings,
     use_nas: bool,
+    protocol: Protocol,
     host: String,
+    port: String,
+    host_key: Option<String>,
+    any_certificate: bool,
     share: String,
     user: String,
     mac: String,
@@ -143,7 +147,11 @@ impl Form {
         *self = Self {
             use_nas: s.nas.is_some(),
             place,
+            protocol: n.protocol,
             host: n.host,
+            port: n.port.map(|p| p.to_string()).unwrap_or_default(),
+            host_key: n.host_key,
+            any_certificate: n.any_certificate,
             share: n.share,
             user: n.user,
             mac: n.mac.unwrap_or_default(),
@@ -165,6 +173,11 @@ impl Form {
         Settings {
             repository: text(&self.s.repository),
             nas: self.use_nas.then(|| Nas {
+                protocol: self.protocol,
+                // 0 is refused with an explanation
+                port: Some(text(&self.port)).filter(|p| !p.is_empty()).map(|p| p.parse().unwrap_or(0)),
+                host_key: self.host_key.clone(),
+                any_certificate: self.any_certificate,
                 host: text(&self.host),
                 share: text(&self.share),
                 user: text(&self.user),
@@ -449,6 +462,12 @@ impl App {
             card(&mut c[1], |ui| {
                 ui.strong(l.t("Storage", "Αποθήκευση"));
                 match s.nas_online {
+                    Some(true) if self.form.s.nas.as_ref().is_some_and(|n| n.protocol != Protocol::Smb) => {
+                        drop(ui.colored_label(GOOD, l.t("The NAS answers", "Το NAS απαντά")))
+                    }
+                    Some(false) if self.form.s.nas.as_ref().is_some_and(|n| n.protocol != Protocol::Smb) => {
+                        drop(ui.colored_label(WARN, l.t("The NAS does not answer", "Το NAS δεν απαντά")))
+                    }
                     Some(true) => drop(ui.colored_label(GOOD, l.t("NAS on this network", "Το NAS είναι στο δίκτυο"))),
                     Some(false) if s.route.is_some() => {
                         let t = l.t("Away from the NAS, backing up through", "Μακριά από το NAS, backup μέσω");
@@ -808,12 +827,26 @@ impl App {
         let f = &mut self.form;
         card(ui, |ui| {
             ui.strong(l.t("Where backups are stored", "Πού αποθηκεύονται"));
-            ui.checkbox(&mut f.use_nas, l.t("On a NAS (Windows share)", "Σε NAS (Windows share)"));
+            ui.checkbox(&mut f.use_nas, l.t("On a NAS or another server", "Σε NAS ή άλλον server"));
             if f.use_nas {
+                protocol_part(ui, l, f);
+                let p = f.protocol;
                 field(ui, l.t("NAS address", "Διεύθυνση NAS"), &mut f.host, "192.0.2.10", false);
-                field(ui, "Share", &mut f.share, "Backup", false);
-                field(ui, l.t("User", "Χρήστης"), &mut f.user, "backup", false);
-                field(ui, l.t("NAS password", "Κωδικός NAS"), &mut f.nas_password, keep, true);
+                if !p.is_folder() {
+                    field(ui, l.t("Port", "Θύρα (port)"), &mut f.port, &p.port().to_string(), false);
+                }
+                match p {
+                    Protocol::Smb => field(ui, "Share", &mut f.share, "Backup", false),
+                    Protocol::Nfs => field(ui, "NFS export", &mut f.share, "/share/Backup", false),
+                    _ => {
+                        let hint = l.t("empty: where the login leads", "κενό: εκεί που οδηγεί η σύνδεση");
+                        field(ui, l.t("Folder on the NAS", "Φάκελος στο NAS"), &mut f.share, hint, false)
+                    }
+                }
+                if p.has_login() {
+                    field(ui, l.t("User", "Χρήστης"), &mut f.user, "backup", false);
+                    field(ui, l.t("NAS password", "Κωδικός NAS"), &mut f.nas_password, keep, true);
+                }
                 field(
                     ui,
                     l.t("Hardware address (MAC)", "Διεύθυνση MAC"),
@@ -823,7 +856,7 @@ impl App {
                 );
             }
             let name = if f.use_nas {
-                l.t("Folder inside the share", "Φάκελος μέσα στο share")
+                l.t("Folder of this PC in there", "Φάκελος αυτού του PC εκεί μέσα")
             } else {
                 l.t("Folder", "Φάκελος")
             };
@@ -835,7 +868,7 @@ impl App {
             field(ui, name, &mut f.s.repository, hint, false);
             password = password_part(ui, l, f, password_set, self.saving);
         });
-        if f.s.nas.is_some() {
+        if f.use_nas && f.protocol == Protocol::Smb && f.s.nas.is_some() {
             card(ui, |ui| {
                 ui.strong(l.t("Away from the NAS (advanced)", "Μακριά από το NAS (για προχωρημένους)"));
                 match &route {
@@ -949,7 +982,7 @@ impl App {
                 self.notice = None;
                 let some = |t: &str| (!t.is_empty()).then(|| t.to_string());
                 self.client.send(Request::Configure {
-                    settings: f.settings(),
+                    settings: Box::new(f.settings()),
                     nas_password: some(&f.nas_password),
                     repository_password: some(&f.repo_password),
                 });
@@ -1221,6 +1254,86 @@ fn label(ui: &mut egui::Ui, name: &str) {
         ui.set_min_width(230.0);
         ui.label(name);
     });
+}
+
+fn protocol_name(l: Lang, p: Protocol) -> &'static str {
+    match p {
+        Protocol::Smb => "Samba / Windows share (SMB)",
+        Protocol::Sftp => "SFTP (SSH)",
+        Protocol::Ftps => l.t("FTPS (encrypted FTP)", "FTPS (κρυπτογραφημένο FTP)"),
+        Protocol::Ftp => l.t("FTP (not encrypted)", "FTP (χωρίς κρυπτογράφηση)"),
+        Protocol::Webdavs => "WebDAV (HTTPS)",
+        Protocol::Webdav => l.t("WebDAV (HTTP, not encrypted)", "WebDAV (HTTP, χωρίς κρυπτογράφηση)"),
+        Protocol::Nfs => "NFS",
+    }
+}
+
+/// The protocol, and what the user should know about the chosen one.
+fn protocol_part(ui: &mut egui::Ui, l: Lang, f: &mut Form) {
+    let before = f.protocol;
+    ui.horizontal(|ui| {
+        label(ui, l.t("Protocol", "Πρωτόκολλο"));
+        egui::ComboBox::from_id_salt("protocol").width(340.0).selected_text(protocol_name(l, f.protocol)).show_ui(
+            ui,
+            |ui| {
+                for p in Protocol::ALL {
+                    ui.selectable_value(&mut f.protocol, p, protocol_name(l, p));
+                }
+            },
+        );
+    });
+    if f.protocol != before {
+        f.port.clear();
+        f.any_certificate = false;
+    }
+    match f.protocol {
+        Protocol::Ftp | Protocol::Webdav => {
+            ui.colored_label(
+                WARN,
+                l.t(
+                    "The NAS password travels unencrypted, so others on the network can read it. The backups \
+                     themselves stay encrypted. SFTP is safer, if the NAS has it.",
+                    "Ο κωδικός του NAS ταξιδεύει χωρίς κρυπτογράφηση, άρα μπορεί να τον διαβάσει κάποιος στο δίκτυο. \
+                     Τα ίδια τα backup μένουν κρυπτογραφημένα. Το SFTP είναι πιο ασφαλές, αν το έχει το NAS.",
+                ),
+            );
+        }
+        Protocol::Ftps | Protocol::Webdavs => {
+            ui.checkbox(
+                &mut f.any_certificate,
+                l.t(
+                    "Accept the certificate that my NAS made itself",
+                    "Δέξου το πιστοποιητικό που έφτιαξε το ίδιο το NAS",
+                ),
+            );
+        }
+        Protocol::Sftp if f.host_key.is_some() => {
+            ui.horizontal(|ui| {
+                ui.weak(l.t(
+                    "The password is sent only to the server that you saved.",
+                    "Ο κωδικός στέλνεται μόνο στον server που αποθήκευσες.",
+                ));
+                if ui.button(l.t("Trust a new server", "Εμπιστοσύνη σε νέο server")).clicked() {
+                    f.host_key = None;
+                }
+            });
+        }
+        Protocol::Sftp => {
+            ui.weak(l.t(
+                "Save remembers this server. Later the password is sent only to the same one.",
+                "Η αποθήκευση θυμάται αυτόν τον server. Μετά ο κωδικός στέλνεται μόνο στον ίδιο.",
+            ));
+        }
+        Protocol::Nfs => {
+            ui.weak(l.t(
+                "NFS has no password: the NAS decides which PCs may write. Save also turns on the NFS client of \
+                 Windows, which Windows Home does not have.",
+                "Το NFS δεν έχει κωδικό: το NAS ορίζει ποια PC γράφουν. Η αποθήκευση ενεργοποιεί και το NFS των \
+                 Windows, που δεν υπάρχει στα Windows Home.",
+            ));
+        }
+        Protocol::Smb => {}
+    }
 }
 
 fn field(ui: &mut egui::Ui, name: &str, value: &mut String, hint: &str, secret: bool) {

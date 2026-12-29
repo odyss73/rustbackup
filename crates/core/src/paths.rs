@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 pub struct Paths {
     /// Configuration, state and logs. Readable by administrators only.
     pub data: PathBuf,
-    /// restic and wimlib. Writable by administrators only, since the service runs them.
+    /// restic, rclone and wimlib. Writable by administrators only, since the service runs them.
     pub tools: PathBuf,
 }
 
@@ -42,6 +42,9 @@ impl Paths {
     }
     pub fn restic(&self) -> PathBuf {
         self.tools.join(if cfg!(windows) { "restic.exe" } else { "restic" })
+    }
+    pub fn rclone(&self) -> PathBuf {
+        self.tools.join(if cfg!(windows) { "rclone.exe" } else { "rclone" })
     }
     pub fn wimlib(&self) -> PathBuf {
         self.tools.join("wimlib").join("wimlib-imagex.exe")

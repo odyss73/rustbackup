@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, storage-protocols]
     tags: ["v*"]
   pull_request:
 
@@ -43,6 +43,9 @@ jobs:
           Get-Verified https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_windows_amd64.zip get\restic.zip da948ad707ed690426473aaba2046cd61f8f90f6f0e7dab6be0d5796531de67d
           Expand-Archive get\restic.zip get\restic
           Copy-Item get\restic\restic_*.exe dist\tools\restic.exe
+          Get-Verified https://github.com/rclone/rclone/releases/download/v1.74.2/rclone-v1.74.2-windows-amd64.zip get\rclone.zip 71f376f47428bd467bf92e8bfe7fb36f4c108a4fc4edd3df30fc74dd409c7eef
+          Expand-Archive get\rclone.zip get\rclone
+          Copy-Item get\rclone\*\rclone.exe dist\tools
           Get-Verified https://wimlib.net/downloads/wimlib-1.14.5-windows-x86_64-bin.zip get\wimlib.zip 2f446d6fa3866582175f1a22a7be198eeee0aec7aba5b4e04ad25c99eae2d265
           Expand-Archive get\wimlib.zip dist\tools\wimlib
           $version = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq rustbackup).version
@@ -59,10 +62,12 @@ jobs:
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts\panel-test.ps1
 
-      - name: Test with the installed restic
+      - name: Test with the installed restic and rclone
         shell: pwsh
         run: |
+          pip install --quiet pyftpdlib==2.2.0 pyopenssl
           $env:RUSTBACKUP_TEST_RESTIC = "$env:ProgramFiles\rustbackup\tools\restic.exe"
+          $env:RUSTBACKUP_TEST_RCLONE = "$env:ProgramFiles\rustbackup\tools\rclone.exe"
           cargo test --workspace --locked -- --nocapture
 
       - name: Back up and restore through the service
@@ -74,6 +79,12 @@ jobs:
         timeout-minutes: 8
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts\route-test.ps1
+
+      - name: Back up through SFTP and NFS
+        if: success() || failure()
+        timeout-minutes: 15
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts\protocol-test.ps1
 
       - name: Update over the installed version
         shell: powershell

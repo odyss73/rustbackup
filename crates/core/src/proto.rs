@@ -161,7 +161,7 @@ pub enum Request {
     Resume,
     /// `None` keeps the stored password. A new one is refused when it does not open the backups.
     Configure {
-        settings: Settings,
+        settings: Box<Settings>,
         nas_password: Option<String>,
         repository_password: Option<String>,
     },

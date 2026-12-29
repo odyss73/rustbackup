@@ -118,5 +118,19 @@ Assert ($r.Code -eq 0) 'the interrupted restore goes on'
 Assert (Test-Path "${w}:\rb-files\me\letter.txt") 'and brings back what was missing'
 Assert (-not (Test-Path "${w}:\rustbackup-unfinished.json")) 'and is finished now'
 
+# --- the same storage through SFTP ---
+$rclone = Join-Path $app 'tools\rclone.exe'
+Copy-Item $rclone $usb
+$server = Start-Process $rclone -PassThru -WindowStyle Hidden -ArgumentList 'serve', 'sftp', $share, '--addr', '127.0.0.1:2022', '--user', 'rbnas', '--pass', $nasPassword
+Start-Sleep -Seconds 3
+Set-Content "$usb\config.json" '{"nas":{"protocol":"sftp","host":"127.0.0.1","port":2022,"share":"","user":"rbnas","mac":null}}'
+$r = Invoke-Restore @($nasPassword, '1', $passwords['laptop2'], '', '', "$disk", 'no', 'q')
+Assert ($r.Text -match '1\. TOWER' -and $r.Text -match 'Cancelled') 'SFTP: the computers and their backups are listed'
+Remove-Item "${w}:\rb-files\me\letter.txt"
+@{ computer = 'TOWER'; repository = 'laptop2'; files = $id } | ConvertTo-Json | Set-Content "${w}:\rustbackup-unfinished.json" -Encoding ASCII
+$r = Invoke-Restore @('y', $nasPassword, $passwords['laptop2'], '')
+Assert ($r.Code -eq 0 -and (Test-Path "${w}:\rb-files\me\letter.txt")) 'SFTP: files are restored'
+Stop-Process -Id $server.Id
+
 Dismount-DiskImage -ImagePath $vhd | Out-Null
 Write-Host 'Restore test OK'

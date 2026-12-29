@@ -1,6 +1,6 @@
 ﻿; Builds rustbackup-setup.exe, a fresh installation and an update in one file:
 ;   ISCC /DVersion=1.2.3 /DStage=folder installer\rustbackup.iss
-; The folder holds the programs, and restic and wimlib in "tools".
+; The folder holds the programs, and restic, rclone and wimlib in "tools".
 
 [Setup]
 AppId=rustbackup

@@ -38,7 +38,7 @@ function Open-Storage {
     return Invoke-Checked $Svc @('open-storage') | ConvertFrom-Json
 }
 
-function Save-Drivers([string]$Root) {
+function Save-Drivers($Storage) {
     Write-Host '--- Saving the drivers of this PC ---'
     $tmp = Join-Path $Work 'export'
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
@@ -56,11 +56,13 @@ function Save-Drivers([string]$Root) {
     $model = "$((Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS').SystemProductName)".Trim()
     [ordered]@{ computer = $env:COMPUTERNAME; model = $model } | ConvertTo-Json |
         Set-Content -LiteralPath (Join-Path $tmp 'computer.json') -Encoding UTF8
-    $dest = Join-Path $Root "restore-kit\drivers\$env:COMPUTERNAME"
-    New-Item -ItemType Directory -Path $dest -Force | Out-Null
-    Copy-Tree $tmp $dest -Mirror
+    $n = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter *.inf).Count
+    if ($Storage.root) {
+        $dest = Join-Path $Storage.root "restore-kit\drivers\$env:COMPUTERNAME"
+        New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        Copy-Tree $tmp $dest -Mirror
+    } else { Invoke-Checked $Svc @('drivers', 'push', $tmp) | Out-Null }
     Remove-Item -LiteralPath $tmp -Recurse -Force
-    $n = @(Get-ChildItem -LiteralPath $dest -Recurse -File -Filter *.inf).Count
     Write-Host "DRIVERS SAVED for $env:COMPUTERNAME ($model): $n"
 }
 
@@ -115,6 +117,8 @@ function New-BootImage($Storage, [string]$Drivers) {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         Copy-Item -LiteralPath (Join-Path $App 'rustbackup-restore.exe'), (Join-Path $App 'tools\restic.exe') -Destination $dir -Force
         Copy-Item -LiteralPath (Join-Path $App 'tools\wimlib') -Destination $dir -Recurse -Force
+        # Everything on the stick is loaded into memory, so this large program goes only where it is needed
+        if ($Storage.nas -and $Storage.nas.protocol -ne 'smb') { Copy-Item -LiteralPath (Join-Path $App 'tools\rclone.exe') -Destination $dir -Force }
         [ordered]@{ nas = $Storage.nas } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $dir 'config.json') -Encoding UTF8
         $shell = Join-Path $sys 'winpeshl.ini'
         if (Test-Path -LiteralPath $shell) {
@@ -218,10 +222,12 @@ function New-Stick {
     if (-not (Test-Path -LiteralPath (Join-Path $App 'tools\wimlib\wimlib-imagex.exe'))) { throw 'wimlib is missing. Install rustbackup again.' }
     $storage = Open-Storage
     # Refreshes this PC every time, so that one forgotten step does not matter here
-    Save-Drivers $storage.root
+    Save-Drivers $storage
     $drivers = Join-Path $Work 'drivers'
+    if (Test-Path -LiteralPath $drivers) { Remove-Item -LiteralPath $drivers -Recurse -Force }
     New-Item -ItemType Directory -Path $drivers -Force | Out-Null
-    Copy-Tree (Join-Path $storage.root 'restore-kit\drivers') $drivers -Mirror
+    if ($storage.root) { Copy-Tree (Join-Path $storage.root 'restore-kit\drivers') $drivers -Mirror }
+    else { Invoke-Checked $Svc @('drivers', 'pull', $drivers) | Out-Null }
     Write-Host 'The stick will know the hardware of:'
     Get-ChildItem -LiteralPath $drivers -Directory | ForEach-Object { Write-Host "  $($_.Name)" }
     $stick = Select-Stick
@@ -234,7 +240,7 @@ $failed = $false
 try {
     if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Only 64-bit Intel and AMD PCs are supported.' }
     New-Item -ItemType Directory -Path $Work -Force | Out-Null
-    if ($ExportDrivers) { Save-Drivers (Open-Storage).root } else { New-Stick }
+    if ($ExportDrivers) { Save-Drivers (Open-Storage) } else { New-Stick }
 } catch {
     $failed = $true
     Write-Host ''

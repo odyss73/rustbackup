@@ -6,13 +6,78 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// How the storage is reached. Windows opens the first two as folders, rclone the others.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    /// Windows share.
+    #[default]
+    Smb,
+    Nfs,
+    Sftp,
+    /// Sends everything unencrypted, the password too.
+    Ftp,
+    Ftps,
+    /// Over HTTP, unencrypted.
+    Webdav,
+    /// Over HTTPS.
+    Webdavs,
+}
+
+impl Protocol {
+    pub const ALL: [Self; 7] = [Self::Smb, Self::Sftp, Self::Ftps, Self::Ftp, Self::Webdavs, Self::Webdav, Self::Nfs];
+
+    pub fn port(self) -> u16 {
+        match self {
+            Self::Smb => 445,
+            Self::Nfs => 2049,
+            Self::Sftp => 22,
+            Self::Ftp | Self::Ftps => 21,
+            Self::Webdav => 80,
+            Self::Webdavs => 443,
+        }
+    }
+    /// Its name in addresses and on the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Smb => "smb",
+            Self::Nfs => "nfs",
+            Self::Sftp => "sftp",
+            Self::Ftp => "ftp",
+            Self::Ftps => "ftps",
+            Self::Webdav => "webdav",
+            Self::Webdavs => "webdavs",
+        }
+    }
+    /// Windows opens it like a folder.
+    pub fn is_folder(self) -> bool {
+        matches!(self, Self::Smb | Self::Nfs)
+    }
+    pub fn has_login(self) -> bool {
+        self != Self::Nfs
+    }
+    pub fn encrypts(self) -> bool {
+        !matches!(self, Self::Ftp | Self::Webdav | Self::Nfs)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Nas {
+    pub protocol: Protocol,
     /// IPv4 address or host name.
     pub host: String,
+    /// Only where it is not the usual one. Windows shares and NFS always use that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Name of the share, or the folder on the server that holds the folders of all computers.
     pub share: String,
     pub user: String,
+    /// SFTP: the key that the server showed when the settings were saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<String>,
+    /// FTPS and WebDAV: accept a certificate that the NAS made for itself.
+    pub any_certificate: bool,
     /// When set, the share is used only if the host answers with this hardware
     /// address, so a different network with the same IP never receives the login.
     pub mac: Option<String>,
@@ -20,7 +85,14 @@ pub struct Nas {
 
 impl Nas {
     pub fn root(&self) -> String {
-        format!(r"\\{}\{}", self.host, self.share)
+        if self.protocol.is_folder() {
+            return format!(r"\\{}\{}", self.host, self.share.replace('/', r"\").trim_matches('\\'));
+        }
+        let (p, port) = (self.protocol.name(), self.port());
+        format!("{p}://{}@{}:{port}/{}", self.user, self.host, self.share.trim_end_matches('/'))
+    }
+    pub fn port(&self) -> u16 {
+        self.port.filter(|_| !self.protocol.is_folder()).unwrap_or(self.protocol.port())
     }
 }
 
@@ -81,8 +153,12 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Where the backups are, for people and to notice another place.
     pub fn repository_url(&self) -> String {
         match &self.nas {
+            Some(n) if !n.protocol.is_folder() => {
+                format!("{}/{}", n.root(), self.repository.replace('\\', "/").trim_matches('/'))
+            }
             Some(n) => format!(r"{}\{}", n.root(), self.repository.trim_matches('\\')),
             None => self.repository.clone(),
         }
@@ -93,13 +169,20 @@ impl Settings {
             bail!("The repository is empty.");
         }
         if let Some(n) = &self.nas {
-            if n.host.is_empty() || n.share.is_empty() || n.user.is_empty() {
-                bail!("The NAS needs an address, a share and a user.");
+            let p = n.protocol;
+            if n.host.is_empty() || (p.has_login() && n.user.is_empty()) || (p.is_folder() && n.share.is_empty()) {
+                bail!(
+                    "The NAS needs an address{}.",
+                    if p.has_login() { ", a share or folder and a user" } else { " and an export" }
+                );
             }
-            if n.host.contains(['\\', '/']) || n.share.contains(['\\', '/']) {
-                bail!("The NAS address and share are plain names without slashes.");
+            if n.host.contains(['\\', '/', ':', '@', ' ']) || (p == Protocol::Smb && n.share.contains(['\\', '/'])) {
+                bail!("The NAS address and share are plain names without slashes. A port has its own field.");
             }
-            if self.repository.split(['\\', '/']).any(|p| p == "..") {
+            if n.port == Some(0) || [&n.host, &n.share, &n.user].iter().any(|t| t.chars().any(char::is_control)) {
+                bail!("The NAS address, folder, user or port is not valid.");
+            }
+            if n.share.split(['\\', '/']).any(|p| p == "..") || self.repository.split(['\\', '/']).any(|p| p == "..") {
                 bail!("The repository folder must be inside the share.");
             }
         }
@@ -207,12 +290,42 @@ mod tests {
 
     #[test]
     fn repository_inside_share() {
-        let nas = Nas { host: "192.0.2.10".into(), share: "Backup".into(), user: "u".into(), mac: None };
+        let nas = Nas { host: "192.0.2.10".into(), share: "Backup".into(), user: "u".into(), ..Default::default() };
         let mut s = Settings { nas: Some(nas), ..ok() };
         assert_eq!(s.repository_url(), r"\\192.0.2.10\Backup\restic");
         s.validate().unwrap();
         s.repository = r"a\..\..\b".into();
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn other_protocols_have_their_own_address() {
+        let host = "192.0.2.10".to_string();
+        let nas =
+            Nas { protocol: Protocol::Sftp, host, share: "Backup/".into(), user: "u".into(), ..Default::default() };
+        let mut s = Settings { nas: Some(nas), ..ok() };
+        s.validate().unwrap();
+        assert_eq!(s.repository_url(), "sftp://u@192.0.2.10:22/Backup/restic");
+        let n = s.nas.as_mut().unwrap();
+        (n.port, n.share) = (Some(2222), String::new());
+        s.validate().unwrap();
+        assert_eq!(s.nas.as_ref().unwrap().port(), 2222);
+        let n = s.nas.as_mut().unwrap();
+        (n.protocol, n.share, n.user) = (Protocol::Nfs, "/share/Backup".into(), String::new());
+        s.validate().unwrap();
+        assert_eq!(s.repository_url(), r"\\192.0.2.10\share\Backup\restic");
+        assert_eq!(s.nas.as_ref().unwrap().port(), 2049);
+        s.nas.as_mut().unwrap().share = "a/../..".into();
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn settings_from_before_are_windows_shares() {
+        let n: Nas = serde_json::from_str(r#"{"host":"h","share":"s","user":"u","mac":null}"#).unwrap();
+        assert_eq!((n.protocol, n.port()), (Protocol::Smb, 445));
+        for p in Protocol::ALL {
+            assert_eq!(serde_json::to_value(p).unwrap(), p.name());
+        }
     }
 
     #[test]

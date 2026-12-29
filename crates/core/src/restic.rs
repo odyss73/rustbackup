@@ -2,6 +2,7 @@
 
 use crate::platform::{Group, GroupIo};
 use crate::proto::{JobKind, Progress, Snapshot};
+use crate::remote::{self, Remote};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::VecDeque;
@@ -30,6 +31,8 @@ const WINDOW: Duration = Duration::from_secs(60);
 pub struct Restic {
     pub exe: PathBuf,
     pub repository: String,
+    /// Set when rclone carries the data.
+    pub rclone: Option<Remote>,
     pub password: String,
     pub cache: PathBuf,
     /// Global options.
@@ -152,10 +155,9 @@ impl Restic {
     pub fn command(&self) -> Command {
         let mut c = Command::new(&self.exe);
         // Nothing from the environment of the service may redirect restic
-        for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().to_ascii_uppercase().starts_with("RESTIC_") {
-                c.env_remove(k);
-            }
+        remote::clean_env(&mut c, "RESTIC_");
+        if let Some(r) = &self.rclone {
+            r.prepare(&mut c);
         }
         c.env("RESTIC_REPOSITORY", &self.repository)
             .env("RESTIC_PASSWORD", &self.password)

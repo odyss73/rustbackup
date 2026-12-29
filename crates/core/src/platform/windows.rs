@@ -1,5 +1,5 @@
 use super::{base64, unbase64, GroupIo, ShareError};
-use crate::config::Nas;
+use crate::config::{Nas, Protocol};
 use crate::proto::Drive;
 use anyhow::{bail, Context, Result};
 use std::ffi::c_void;
@@ -362,12 +362,19 @@ pub fn connect_share(nas: &Nas, password: &str) -> Result<(), ShareError> {
     // Naming the server makes Windows treat the user as an account of the NAS
     let user = wide(&if nas.user.contains('\\') { nas.user.clone() } else { format!(r"{}\{}", nas.host, nas.user) });
     let password = wide(password);
+    let nfs = nas.protocol == Protocol::Nfs;
+    // Named, because a Windows share of the same name may exist too
+    let provider = wide("NFS Network");
     let connect = || {
         // SAFETY: the strings outlive the call and unused members are null
         unsafe {
             let mut r: NETRESOURCEW = zeroed();
             r.dwType = RESOURCETYPE_DISK;
             r.lpRemoteName = root.as_ptr() as *mut u16;
+            if nfs {
+                r.lpProvider = provider.as_ptr() as *mut u16;
+                return WNetAddConnection2W(&r, null(), null(), CONNECT_TEMPORARY);
+            }
             WNetAddConnection2W(&r, password.as_ptr(), user.as_ptr(), CONNECT_TEMPORARY)
         }
     };
@@ -395,6 +402,29 @@ pub fn connect_share(nas: &Nas, password: &str) -> Result<(), ShareError> {
         | ERROR_ACCOUNT_LOCKED_OUT => ShareError::Login(text),
         _ => ShareError::Other(text),
     })
+}
+
+/// Turns on the NFS client of Windows, which is a part that is off at first.
+pub fn enable_nfs() -> Result<()> {
+    let system =
+        std::env::var_os("SystemRoot").map_or_else(|| r"C:\Windows".into(), std::path::PathBuf::from).join("System32");
+    if system.join("nfsclnt.exe").is_file() {
+        return Ok(());
+    }
+    let mut c = Command::new(system.join("dism.exe"));
+    c.args(["/online", "/enable-feature", "/all", "/norestart", "/quiet"]);
+    c.args(["/featurename:ServicesForNFS-ClientOnly", "/featurename:ClientForNFS-Infrastructure"]);
+    prepare(&mut c);
+    let code = c.output().context("Starting dism")?.status.code();
+    if code == Some(3010) {
+        bail!("Windows turned on its NFS client and needs a restart. Restart the PC and save again.");
+    }
+    if code != Some(0) || !system.join("nfsclnt.exe").is_file() {
+        bail!(
+            "Windows could not turn on its NFS client. Windows Home does not have it: choose SFTP or a Windows share."
+        );
+    }
+    Ok(())
 }
 
 // ---------- machine ----------
