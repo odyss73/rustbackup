@@ -109,7 +109,7 @@ jobs:
       - name: Start a virtual PC from the restore USB
         shell: powershell
         if: github.event_name == 'push' && steps.usb.outcome == 'success' && !cancelled()
-        timeout-minutes: 25
+        timeout-minutes: 35
         run: powershell -ExecutionPolicy Bypass -File scripts\boot-test.ps1
 
       - name: Uninstall

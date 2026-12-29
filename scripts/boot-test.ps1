@@ -70,7 +70,8 @@ try {
     Start-Sleep -Seconds 30
     Show-Screen 'disks'
     foreach ($a in '0', '1', 'ERASE 0') { Send-Line $a; Start-Sleep -Seconds 5 }
-    Start-Sleep -Seconds 330
+    # The very many files of the test image need minutes without hardware acceleration
+    Start-Sleep -Seconds 780
     Show-Screen 'end'
     Send-Monitor 'quit'
     if (-not $p.WaitForExit(30000)) { throw 'The virtual PC did not stop.' }
