@@ -413,7 +413,8 @@ pub fn enable_nfs() -> Result<()> {
     }
     let mut c = Command::new(system.join("dism.exe"));
     c.args(["/online", "/enable-feature", "/all", "/norestart", "/quiet"]);
-    c.args(["/featurename:ServicesForNFS-ClientOnly", "/featurename:ClientForNFS-Infrastructure"]);
+    // Its parent, which /all adds, has another name on Windows Server
+    c.arg("/featurename:ClientForNFS-Infrastructure");
     prepare(&mut c);
     let code = c.output().context("Starting dism")?.status.code();
     if code == Some(3010) {
@@ -421,7 +422,8 @@ pub fn enable_nfs() -> Result<()> {
     }
     if code != Some(0) || !system.join("nfsclnt.exe").is_file() {
         bail!(
-            "Windows could not turn on its NFS client. Windows Home does not have it: choose SFTP or a Windows share."
+            "Windows could not turn on its NFS client (dism: {}). Windows Home does not have it: choose SFTP or a Windows share.",
+            code.unwrap_or(-1)
         );
     }
     Ok(())
