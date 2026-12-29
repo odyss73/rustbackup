@@ -84,6 +84,9 @@ impl Remote {
                 set("TYPE", "ftp".into());
                 if nas.protocol == Protocol::Ftps {
                     set(if port == 990 { "TLS" } else { "EXPLICIT_TLS" }, "true".into());
+                    // Uploads hang on some servers when TLS 1.3 resumes a session, and other servers insist
+                    // on resuming. With TLS 1.2 both work
+                    set("DISABLE_TLS13", "true".into());
                     set("NO_CHECK_CERTIFICATE", nas.any_certificate.to_string());
                 }
             }
