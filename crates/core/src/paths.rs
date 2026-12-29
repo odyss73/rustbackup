@@ -68,15 +68,5 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     f.write_all(data)?;
     f.sync_all()?;
     drop(f);
-    // Windows refuses this for a moment while another program, often a virus scanner, has
-    // one of the two files open
-    for _ in 0..20 {
-        match std::fs::rename(&tmp, path) {
-            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            r => return r,
-        }
-    }
     std::fs::rename(&tmp, path)
 }
