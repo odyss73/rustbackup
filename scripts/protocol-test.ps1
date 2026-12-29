@@ -40,7 +40,10 @@ $env:RUSTBACKUP_NAS_PASSWORD = 'Nas-Test-4713!'
 
 # --- SFTP ---
 $server = Start-Process $rclone -PassThru -WindowStyle Hidden -ArgumentList 'serve', 'sftp', "$root\sftp", '--addr', '127.0.0.1:2023', '--user', 'rbsftp', '--pass', $env:RUSTBACKUP_NAS_PASSWORD
-Start-Sleep -Seconds 3
+for ($i = 0; -not (Get-NetTCPConnection -LocalPort 2023 -State Listen -ErrorAction SilentlyContinue); $i++) {
+    if ($server.HasExited -or $i -ge 60) { throw 'The SFTP server of the test did not start.' }
+    Start-Sleep -Seconds 1
+}
 Invoke-Svc @('configure', '--repository', '""', '--source', "$root\src", '--nas', '127.0.0.1', 'Backup', 'rbsftp', '--protocol', 'sftp', '--port', '2023')
 Test-Everything 'sftp' "$root\sftp\Backup"
 Invoke-Svc @('open-storage')
