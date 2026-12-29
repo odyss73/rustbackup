@@ -245,6 +245,10 @@ impl App {
                         self.form.repo_password.clear();
                         self.form.repo_password2.clear();
                         self.client.send(Request::Drives);
+                        if self.page == Page::Settings && self.form.s.repository.trim().is_empty() {
+                            // The service has chosen a folder
+                            self.client.send(Request::Settings);
+                        }
                     }
                     Response::Status(_) => {}
                 },
@@ -686,7 +690,12 @@ impl App {
             } else {
                 l.t("Folder", "Φάκελος")
             };
-            field(ui, name, &mut f.s.repository, "restic", false);
+            let hint = if f.use_nas {
+                l.t("automatic: the name of this PC", "αυτόματα: το όνομα αυτού του PC")
+            } else {
+                r"E:\Backup"
+            };
+            field(ui, name, &mut f.s.repository, hint, false);
             field(ui, l.t("Encryption password", "Κωδικός κρυπτογράφησης"), &mut f.repo_password, keep, true);
             if !f.repo_password.is_empty() {
                 field(

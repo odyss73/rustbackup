@@ -436,8 +436,8 @@ impl Engine {
         self.open_repository(&restic, kind)?;
         self.refresh_space(&restic);
         if matches!(access, Access::Direct) && kind != JobKind::Restore {
-            let name = std::env::var("COMPUTERNAME").unwrap_or_default();
-            if let Err(e) = restore_kit::announce(&config.settings, &name) {
+            let (name, id) = (restore_kit::computer_name(), platform::machine_id());
+            if let Err(e) = restore_kit::announce(&config.settings, &name, id.as_deref()) {
                 logs::write(&self.paths.logs(), kind, &format!("The note for the restore USB was not saved: {e:#}"));
             }
         }
@@ -780,7 +780,30 @@ impl Engine {
         Ok(())
     }
 
-    pub fn configure(&self, settings: Settings, nas: Option<String>, repo: Option<String>) -> Result<()> {
+    /// Without a folder inside the share, this computer gets one of its own.
+    fn own_folder(&self, c: &Config, s: &Settings) -> Result<String> {
+        let nas = s.nas.as_ref().context("The repository is empty.")?;
+        if let Some(old) = &c.settings.nas {
+            if old.root().eq_ignore_ascii_case(&nas.root()) && !c.settings.repository.is_empty() {
+                return Ok(c.settings.repository.clone());
+            }
+        }
+        if !same_network(nas) {
+            bail!("The NAS is not on this network. It is needed now to make a folder for this computer.");
+        }
+        platform::connect_share(nas, &c.nas_password_plain()?)?;
+        let (root, name, id) = (nas.root(), restore_kit::computer_name(), platform::machine_id());
+        let folder = restore_kit::choose_folder(root.as_ref(), &name, id.as_deref())?;
+        restore_kit::note(root.as_ref(), &folder, &name, id.as_deref()).context("Writing to the share")?;
+        Ok(folder)
+    }
+
+    pub fn configure(&self, mut settings: Settings, nas: Option<String>, repo: Option<String>) -> Result<()> {
+        let automatic = settings.nas.is_some() && settings.repository.trim().is_empty();
+        if automatic {
+            // Checked now and chosen below, once the passwords are known
+            settings.repository = "-".into();
+        }
         settings.validate()?;
         let mut c = self.lock().config.clone().unwrap_or_default();
         if let Some(p) = nas {
@@ -797,6 +820,9 @@ impl Engine {
         }
         if settings.nas.is_some() && c.nas_password.is_empty() {
             bail!("The NAS password is missing.");
+        }
+        if automatic {
+            settings.repository = self.own_folder(&c, &settings)?;
         }
         let moved = !c.settings.repository.is_empty() && c.settings.repository_url() != settings.repository_url();
         c.settings = settings;

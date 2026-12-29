@@ -82,6 +82,9 @@ pub fn space(path: &str) -> Option<(u64, u64)> {
             .then(|| (s.f_bavail as u64 * s.f_frsize as u64, s.f_blocks as u64 * s.f_frsize as u64))
     }
 }
+pub fn machine_id() -> Option<String> {
+    None
+}
 pub fn on_ac_power() -> Option<bool> {
     None
 }

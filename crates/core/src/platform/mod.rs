@@ -72,6 +72,28 @@ pub(crate) fn unbase64(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The id that the maker gave the computer, from the SMBIOS tables. Many boards have none,
+/// or all the same one.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn smbios_uuid(mut t: &[u8]) -> Option<String> {
+    while t.len() >= 4 {
+        let (kind, len) = (t[0], t[1] as usize);
+        if len < 4 || len > t.len() {
+            return None;
+        }
+        if kind == 1 && len >= 24 {
+            let u = &t[8..24];
+            let id: String = u.iter().map(|b| format!("{b:02x}")).collect();
+            let fake = u.iter().all(|b| *b == u[0]) || id == "00020003000400050006000700080009";
+            return (!fake).then_some(id);
+        }
+        // Texts follow, and end with two zeros
+        let end = t[len..].windows(2).position(|w| w == [0, 0])?;
+        t = &t[len + end + 2..];
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,5 +114,22 @@ mod tests {
         assert!(same_mac("00-1a-2B-3c-4D-5e", "00:1A:2B:3C:4D:5E"));
         assert!(!same_mac("", ""));
         assert!(!same_mac("00-1a-2B-3c-4D-5e", "00:1A:2B:3C:4D:5F"));
+    }
+    #[test]
+    fn the_id_is_read_from_the_smbios_tables() {
+        let table = |uuid: [u8; 16]| {
+            let mut t = vec![0, 6, 0, 0, 1, 0];
+            t.extend(*b"Maker\0\0");
+            t.extend([1, 27, 1, 0, 1, 2, 3, 4]);
+            t.extend(uuid);
+            t.extend([6, 0, 0, 0, 0]);
+            t
+        };
+        let mut uuid = [7; 16];
+        assert_eq!(super::smbios_uuid(&table(uuid)), None);
+        uuid[0] = 0xAB;
+        assert_eq!(super::smbios_uuid(&table(uuid)).unwrap(), format!("ab{}", "07".repeat(15)));
+        assert_eq!(super::smbios_uuid(&table(uuid)[..20]), None);
+        assert_eq!(super::smbios_uuid(&[]), None);
     }
 }

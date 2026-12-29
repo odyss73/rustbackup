@@ -243,9 +243,9 @@ fn a_wrong_password_or_a_lost_repository_never_starts_over() {
     let s = rig.wait("error", |s| s.history.last_error.is_some());
     assert!(s.history.last_error.unwrap().contains("password is wrong"));
 
-    rig.configure(Some(PASSWORD));
+    // The job that failed runs again by itself once the settings are corrected
     fs::rename(rig.repo(), rig.dir.path().join("moved")).unwrap();
-    rig.ok(Request::BackupNow { kind: JobKind::Files });
+    rig.configure(Some(PASSWORD));
     let s = rig.wait("error", |s| s.history.last_error.is_some());
     assert!(s.history.last_error.unwrap().contains("missing"));
     assert!(!rig.repo().exists());

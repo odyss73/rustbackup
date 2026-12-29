@@ -264,6 +264,21 @@ impl Group {
     }
 }
 
+/// See `smbios_uuid`.
+pub fn machine_id() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemFirmwareTable, RSMB};
+    // SAFETY: the first call asks for the size, the second one fills a buffer of that size
+    let data = unsafe {
+        let n = GetSystemFirmwareTable(RSMB, 0, null_mut(), 0);
+        let mut v = vec![0u8; n as usize];
+        let got = GetSystemFirmwareTable(RSMB, 0, v.as_mut_ptr() as _, n);
+        v.truncate(if got <= n { got as usize } else { 0 });
+        v
+    };
+    // A header of 8 bytes comes first
+    super::smbios_uuid(data.get(8..)?)
+}
+
 /// Keeps Windows from sleeping while it exists.
 pub struct KeepAwake(Handle);
 impl KeepAwake {

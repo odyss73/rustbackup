@@ -52,7 +52,8 @@ The green **Code** button on GitHub downloads the source code, which cannot be i
 
 ## Limits
 
-- One PC per repository. After an interruption, rustbackup removes the locks it finds there.
+- One PC per folder. On a NAS, every PC makes its own one, named after the PC, so all of them can
+  use the same share and user. After an interruption, rustbackup removes the locks it finds there.
 - The automatic tests cover file backups on Windows. NAS logins and system images are tested by hand only.
 - The restore USB starts 64-bit Intel and AMD PCs with UEFI. It restores drive C. Other drives
   are restored from the panel afterwards.
@@ -63,8 +64,7 @@ The green **Code** button on GitHub downloads the source code, which cannot be i
 
 ## Rebuild a whole PC
 
-One USB stick serves all PCs that back up to the same share or drive. Each PC needs its own
-repository folder there, and **Also Windows and the programs** turned on in its settings.
+One USB stick serves all PCs that back up to the same share or drive. Each PC needs **Also Windows and the programs** turned on in its settings.
 
 1. On every PC, open **Restore USB** in the panel and save its drivers. The stick needs them to
    find the network and the disk of that PC.

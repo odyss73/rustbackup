@@ -78,5 +78,19 @@ Assert ((Invoke-Panel $hex) -eq 0) 'the panel loads and tests a route'
 Wait-For 'the route of the panel' { param($s) $s.route -eq 'Panel' } | Out-Null
 Assert ((Invoke-Panel 'test') -eq 0) 'the panel tests the route'
 Invoke-Svc @('route', 'remove')
+
+# --- the NAS on this network, without a folder in the settings ---
+$pc = $env:COMPUTERNAME
+Remove-Item "$root\share\restore-kit" -Recurse -Force -ErrorAction SilentlyContinue
+function Get-Folder {
+    (Get-Content "$env:ProgramData\rustbackup\config.json" -Raw | ConvertFrom-Json).repository
+}
+Invoke-Svc @('configure', '--repository', '""', '--source', "$root\src", '--nas', '127.0.0.1', 'RBROUTE', 'rbroute')
+Assert ((Get-Folder) -eq $pc) "the folder is named after the computer ($(Get-Folder))"
+Wait-For 'backup into it' { param($s) $s.history.files_ok -and $s.history.maintenance_ok -and -not $s.job } | Out-Null
+Assert (Test-Path "$root\share\$pc\config") 'the repository is in that folder'
+$note = "$root\share\restore-kit\computers\$pc.json"
+Assert ((Get-Content $note -Raw | ConvertFrom-Json).repository -eq $pc) 'the restore USB can name it'
+Write-Host "id: $((Get-Content $note -Raw | ConvertFrom-Json).id)"
 Remove-NetIPAddress -IPAddress $ip -Confirm:$false
 Write-Host 'Route test OK'

@@ -29,7 +29,8 @@ rustbackup-service - background backup service
   log [files|image|maintenance|restore]
   configure OPTIONS        passwords come from RUSTBACKUP_REPO_PASSWORD
                            and RUSTBACKUP_NAS_PASSWORD
-      --repository PATH    local folder, or folder inside the NAS share
+      --repository PATH    local folder, or folder inside the NAS share. Without it, each
+                           computer gets its own folder in the share
       --source PATH        repeat for each folder or drive
       --nas HOST SHARE USER
       --image              also back up Windows and the programs
