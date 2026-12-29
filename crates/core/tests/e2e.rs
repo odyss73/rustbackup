@@ -154,7 +154,7 @@ fn an_interrupted_backup_continues() {
     rig.configure(Some(PASSWORD));
     // Stop once a good part has reached the repository
     let data = rig.repo().join("data");
-    rig.wait("some data", |_| data.is_dir() && size(&data) > total / 4);
+    rig.wait("some data", |_| data.is_dir() && size(&data) > total / 2);
     rig.ok(Request::Pause);
     let s = rig.wait("pause", |s| s.phase == Phase::Paused);
     assert!(s.job.is_some_and(|j| j.progress.held));
