@@ -28,6 +28,9 @@ fn main() {
             std::process::exit(client::elevated_request(job) as i32);
         }
     }
+    if args.iter().any(|a| a == START_SERVICE) {
+        std::process::exit(client::elevated_start() as i32);
+    }
     // Many PCs have no usable OpenGL: virtual machines, remote sessions, missing graphics
     // drivers. Direct3D always works there, if necessary on the processor alone. It gets
     // a new process, because the failed attempt may leave the window system half started.
@@ -46,6 +49,7 @@ fn main() {
 }
 
 const DIRECT3D: &str = "--direct3d";
+pub const START_SERVICE: &str = "--start-service";
 /// The window was created, so a later error is not about the graphics.
 static STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -212,6 +216,8 @@ struct App {
     /// Settings or a new password are on their way to the service.
     saving: bool,
     usb: usb::Usb,
+    /// The user asked for the service to start.
+    starting: bool,
 }
 
 impl App {
@@ -266,6 +272,7 @@ impl App {
             was_running: false,
             route_busy: false,
             saving: false,
+            starting: false,
         }
     }
 
@@ -289,10 +296,17 @@ impl App {
                     self.was_running = running;
                     self.status = Some(s);
                     if back {
+                        self.notice = None;
                         self.client.send(Request::Settings);
                         self.client.send(Request::Drives);
                     }
                 }
+                Event::Started(None) => {
+                    self.starting = false;
+                    self.notice = Some((WARN, declined(self.lang).into()));
+                }
+                // The next status says whether it runs. A reason was shown if it does not
+                Event::Started(Some(_)) => self.starting = false,
                 Event::Usb(e) => {
                     if let Some(e) = self.usb.event(e, self.lang) {
                         self.notice = Some((BAD, e));
@@ -434,18 +448,45 @@ impl App {
         ui.add_space(8.0);
     }
 
+    /// The panel asks again every second, so this goes away by itself.
+    fn no_service(&mut self, ui: &mut egui::Ui, error: &str) {
+        let l = self.lang;
+        // Windows starts the service about two minutes after its own start, on a slow PC later
+        let fresh = os::uptime().is_some_and(|t| t < std::time::Duration::from_secs(6 * 60));
+        if fresh || self.starting {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(l.t("Starting", "Ξεκινά")).size(18.0).color(ACCENT));
+            });
+            ui.label(if self.starting {
+                l.t("The service is being started.", "Το service ξεκινά τώρα.")
+            } else {
+                l.t(
+                    "Windows has just started, and rustbackup follows a few minutes later. This page changes by itself.",
+                    "Τα Windows μόλις άνοιξαν, και το rustbackup ξεκινά λίγα λεπτά μετά. Η σελίδα θα αλλάξει μόνη της.",
+                )
+            });
+        } else {
+            ui.label(RichText::new(l.t("The service is not running", "Το service δεν τρέχει")).size(18.0).color(BAD));
+            ui.label(l.t("No backups are made until it runs.", "Μέχρι να τρέξει, δεν γίνονται backup."));
+            ui.weak(error);
+        }
+        let b = egui::Button::new(l.t("Start now", "Εκκίνηση τώρα"));
+        if ui.add_enabled(!self.starting, b).clicked() {
+            self.starting = true;
+            self.notice = None;
+            self.client.start_service();
+        }
+    }
+
     fn overview(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
         ui.heading(l.t("Overview", "Επισκόπηση"));
         let s = match &self.status {
             Some(Ok(s)) => s.clone(),
             Some(Err(e)) => {
-                card(ui, |ui| {
-                    ui.label(
-                        RichText::new(l.t("The service is not running", "Το service δεν τρέχει")).size(18.0).color(BAD),
-                    );
-                    ui.label(e);
-                });
+                let e = e.clone();
+                card(ui, |ui| self.no_service(ui, &e));
                 return;
             }
             None => {
@@ -1064,7 +1105,9 @@ impl eframe::App for App {
                     });
                 });
             }
-            if let Some((c, t)) = &self.notice {
+            // Without the service every question fails, and its page already says so
+            let known = matches!(&self.status, Some(Err(e)) if self.notice.as_ref().is_some_and(|n| n.1 == *e));
+            if let Some((c, t)) = self.notice.as_ref().filter(|_| !known || self.page != Page::Overview) {
                 ui.colored_label(*c, t);
             }
             if self.page == Page::Log {

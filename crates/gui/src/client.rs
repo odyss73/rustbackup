@@ -20,6 +20,8 @@ pub enum Event {
     Refused,
     PasswordSaved(Result<PathBuf, String>),
     Usb(crate::usb::UsbEvent),
+    /// The service was asked to start. `None` when the user declined.
+    Started(Option<u32>),
 }
 
 /// How an action on the route to the NAS ended.
@@ -148,6 +150,20 @@ pub fn elevated_request(file: &str) -> u32 {
     REFUSED
 }
 
+/// The elevated copy: starts the service, and registers it first if it is missing.
+pub fn elevated_start() -> u32 {
+    let exe = std::env::current_exe().unwrap_or_default().with_file_name("rustbackup-service.exe");
+    let mut c = std::process::Command::new(exe);
+    rustbackup_core::platform::prepare(&mut c);
+    let error = match c.arg("setup").output() {
+        Ok(o) if o.status.success() => return DONE,
+        Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+        Err(e) => e.to_string(),
+    };
+    crate::os::show_error(&error);
+    REFUSED
+}
+
 /// Only changes: their answer is nothing more than yes or no.
 fn can_elevate(r: &Request) -> bool {
     matches!(r, Request::Configure { .. } | Request::ChangePassword { .. })
@@ -257,6 +273,20 @@ impl Client {
             std::thread::sleep(Duration::from_secs(1));
         });
         Self { tx, rx, ctx, demo }
+    }
+
+    pub fn start_service(&self) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let owner = crate::os::window();
+        std::thread::spawn(move || {
+            let code = crate::os::run_as_admin(crate::START_SERVICE, owner);
+            if code == Some(DONE) {
+                // Until it answers
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            let _ = tx.send(Event::Started(code));
+            ctx.request_repaint();
+        });
     }
 
     pub fn is_demo(&self) -> bool {

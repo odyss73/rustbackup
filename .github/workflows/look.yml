@@ -1,0 +1,20 @@
+name: "Temporary: look at the driver registry"
+on:
+  push:
+    branches: [usb-in-panel]
+jobs:
+  look:
+    runs-on: windows-latest
+    steps:
+      - shell: powershell
+        run: |
+          $db = 'HKLM:\SYSTEM\DriverDatabase'
+          Get-WindowsDriver -Online | ForEach-Object { "$($_.Driver) $($_.ClassName) $($_.OriginalFileName)" }
+          '--- INF FILES'
+          Get-ChildItem "$db\DriverInfFiles" | Where-Object { $_.PSChildName -like 'oem*' } | ForEach-Object { $k = $_; "$($k.PSChildName): " + (($k.GetValueNames() | ForEach-Object { "[$_]=" + (@($k.GetValue($_)) -join '|') }) -join ' ; ') }
+          '--- PACKAGES'
+          Get-ChildItem "$db\DriverPackages" | Where-Object { $_.GetValue('') -like 'oem*' } | ForEach-Object { "$($_.PSChildName) = $($_.GetValue(''))" }
+          '--- WINRE'
+          reagentc /info
+          Get-ChildItem C:\Windows\System32\Recovery -Force | Select-Object Name, Length
+          Get-ChildItem C:\Windows\INF\net*g*.inf | ForEach-Object { $_.Name } | Select-Object -First 40

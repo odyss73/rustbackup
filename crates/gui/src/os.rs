@@ -131,6 +131,17 @@ fn file_window(title: &str, filter: &str, name: &str, save: bool, owner: isize) 
     ok.then(|| std::ffi::OsString::from_wide(&file[..end]).into())
 }
 
+/// Time since Windows started.
+#[cfg(windows)]
+pub fn uptime() -> Option<std::time::Duration> {
+    // SAFETY: takes nothing
+    Some(std::time::Duration::from_millis(unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }))
+}
+#[cfg(not(windows))]
+pub fn uptime() -> Option<std::time::Duration> {
+    None
+}
+
 #[cfg(windows)]
 pub fn is_admin() -> bool {
     // SAFETY: takes nothing

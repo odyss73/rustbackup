@@ -45,3 +45,11 @@ if ($Update) {
     Assert ((Get-FileHash "$data\config.json").Hash -eq $config) 'the settings stayed'
     Assert ($s.history.files_ok -eq $before.files_ok) 'the history stayed'
 }
+if ($Update) {
+    # The button of the panel. The runner is an administrator already
+    Stop-Service rustbackup
+    $p = Start-Process "$app\rustbackup.exe" -ArgumentList '--start-service' -PassThru
+    $null = $p.Handle
+    Assert ($p.WaitForExit(30000) -and $p.ExitCode -eq 0) 'the panel starts the service'
+    Assert ((Get-Service rustbackup).Status -in 'Running', 'StartPending') 'it runs again'
+}
