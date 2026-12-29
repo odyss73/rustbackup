@@ -80,9 +80,9 @@ jobs:
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts\route-test.ps1
 
-      - name: Back up through SFTP and NFS
+      - name: Back up through SFTP
         if: success() || failure()
-        timeout-minutes: 15
+        timeout-minutes: 8
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts\protocol-test.ps1
 
@@ -111,6 +111,12 @@ jobs:
         if: github.event_name == 'push' && steps.usb.outcome == 'success' && !cancelled()
         timeout-minutes: 25
         run: powershell -ExecutionPolicy Bypass -File scripts\boot-test.ps1
+
+      - name: Back up through NFS
+        if: success() || failure()
+        timeout-minutes: 15
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts\protocol-test.ps1 -Nfs
 
       - name: Uninstall
         shell: powershell
