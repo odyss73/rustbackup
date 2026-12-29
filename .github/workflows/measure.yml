@@ -1,0 +1,45 @@
+# Temporary: compares ways to stream a system image into restic. Not for main.
+name: Measure
+on:
+  push:
+    branches: [measure-image]
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        defender: [false, true]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory C:\m | Out-Null
+          function Get-Verified($Url, $File, $Sha256) {
+            Invoke-WebRequest $Url -OutFile $File
+            if ((Get-FileHash $File).Hash -ne $Sha256) { throw "Checksum mismatch: $Url" }
+          }
+          Get-Verified https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_windows_amd64.zip C:\m\restic.zip da948ad707ed690426473aaba2046cd61f8f90f6f0e7dab6be0d5796531de67d
+          Expand-Archive C:\m\restic.zip C:\m\r
+          Copy-Item C:\m\r\restic_*.exe C:\m\restic.exe
+          Get-Verified https://wimlib.net/downloads/wimlib-1.14.5-windows-x86_64-bin.zip C:\m\wimlib.zip 2f446d6fa3866582175f1a22a7be198eeee0aec7aba5b4e04ad25c99eae2d265
+          Expand-Archive C:\m\wimlib.zip C:\m\wimlib
+          Get-Volume | Format-Table DriveLetter, SizeRemaining, Size
+      - name: Defender
+        if: matrix.defender
+        shell: powershell
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $false
+          foreach ($p in @((Get-MpPreference).ExclusionPath)) { if ($p) { Remove-MpPreference -ExclusionPath $p } }
+          Start-Sleep 20
+      - name: State
+        shell: powershell
+        run: Get-MpComputerStatus -ErrorAction SilentlyContinue | Format-List AMServiceEnabled, RealTimeProtectionEnabled, OnAccessProtectionEnabled
+      - name: Measure
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts\measure-image.ps1
