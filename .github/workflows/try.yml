@@ -1,0 +1,47 @@
+# Temporary, for this branch only
+name: Try
+on:
+  push:
+    branches: [storage-protocols-try]
+jobs:
+  ftps:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: |
+          pip install --quiet pyftpdlib==2.2.0 pyopenssl
+          mkdir t, t\srv | Out-Null
+          Invoke-WebRequest https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_windows_amd64.zip -OutFile t\a.zip; Expand-Archive t\a.zip t\a
+          Invoke-WebRequest https://github.com/rclone/rclone/releases/download/v1.74.2/rclone-v1.74.2-windows-amd64.zip -OutFile t\b.zip; Expand-Archive t\b.zip t\b
+          Copy-Item t\a\*.exe t\restic.exe; Copy-Item t\b\*\rclone.exe t
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=nas" -keyout t/k.pem -out t/c.pem 2>$null
+          Set-Content t\s.py @'
+          import logging, sys
+          from pyftpdlib.authorizers import DummyAuthorizer
+          from pyftpdlib.handlers import TLS_FTPHandler as H
+          from pyftpdlib.servers import FTPServer
+          logging.basicConfig(level=logging.DEBUG, filename='t/server.log')
+          H.authorizer = DummyAuthorizer(); H.authorizer.add_user('u', 'p', 't/srv', perm='elradfmwMT')
+          H.certfile, H.keyfile = 't/c.pem', 't/k.pem'
+          H.tls_control_required = H.tls_data_required = True
+          FTPServer(('127.0.0.1', 2121), H).serve_forever()
+          '@
+          Start-Process python -ArgumentList 't\s.py' -WindowStyle Hidden
+          Start-Sleep 3
+          $env:RCLONE_CONFIG = 'NUL'; $env:RCLONE_CONFIG_NAS_TYPE = 'ftp'; $env:RCLONE_CONFIG_NAS_HOST = '127.0.0.1'; $env:RCLONE_CONFIG_NAS_PORT = '2121'
+          $env:RCLONE_CONFIG_NAS_USER = 'u'; $env:RCLONE_CONFIG_NAS_PASS = (t\rclone obscure p); $env:RCLONE_CONFIG_NAS_EXPLICIT_TLS = 'true'; $env:RCLONE_CONFIG_NAS_NO_CHECK_CERTIFICATE = 'true'
+          $env:RCLONE_TIMEOUT = '20s'; $env:RESTIC_PASSWORD = 'x'
+          foreach ($mode in 'plain', 'no13', 'nocache') {
+            $env:RCLONE_CONFIG_NAS_DISABLE_TLS13 = "$($mode -eq 'no13')".ToLower()
+            $env:RCLONE_CONFIG_NAS_TLS_CACHE_SIZE = if ($mode -eq 'nocache') { '0' } else { '32' }
+            "===== $mode"
+            Measure-Command { 'hello' | t\rclone rcat "nas:$mode/a.txt" --retries 1 -vv 2>&1 | Select-Object -Last 15 | Out-Host } | ForEach-Object TotalSeconds
+            $env:RCLONE_LOG_FILE = "t\$mode.log"; $env:RCLONE_LOG_LEVEL = 'DEBUG'
+            $p = Start-Process t\restic.exe -ArgumentList '-r', "rclone:nas:$mode/repo", '-o', 'rclone.program=t/rclone.exe', 'init' -PassThru -NoNewWindow
+            if (-not $p.WaitForExit(70000)) { 'STUCK'; taskkill /T /F /PID $p.Id }
+            Remove-Item Env:RCLONE_LOG_FILE, Env:RCLONE_LOG_LEVEL
+            Get-Content "t\$mode.log" -Tail 25
+          }
+          '===== server'; Get-Content t\server.log -Tail 60
