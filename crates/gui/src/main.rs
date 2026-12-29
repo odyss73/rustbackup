@@ -255,8 +255,11 @@ impl App {
                         self.awake = want;
                         os::keep_display_on(want);
                     }
-                    if self.was_running && !running && self.snapshots.is_some() {
-                        self.client.send(Request::Snapshots);
+                    if self.was_running && !running {
+                        self.client.send(Request::Drives);
+                        if self.snapshots.is_some() {
+                            self.client.send(Request::Snapshots);
+                        }
                     }
                     self.was_running = running;
                     self.status = Some(s);
@@ -343,6 +346,10 @@ impl App {
                                 // The service may have chosen a folder
                                 self.client.send(Request::Settings);
                                 self.form.nas_password.clear();
+                                if self.form.place.is_empty() {
+                                    // Set up for the first time: the button for the first backup is there
+                                    self.page = Page::Overview;
+                                }
                             }
                             self.form.forget_password();
                             // Until the next status arrives
@@ -482,8 +489,10 @@ impl App {
                     }
                     if d.file_system.is_empty() && !d.included {
                         ui.colored_label(WARN, l.t("not backed up", "όχι στο backup"));
-                    } else if d.included {
+                    } else if d.included && d.backed_up {
                         ui.colored_label(GOOD, l.t("backed up", "στο backup"));
+                    } else if d.included {
+                        ui.colored_label(WARN, l.t("chosen, no backup yet", "επιλεγμένος, χωρίς backup ακόμα"));
                     } else {
                         ui.colored_label(WARN, l.t("not backed up as a whole", "όχι ολόκληρος στο backup"));
                     }
@@ -517,6 +526,11 @@ impl App {
                     .clicked()
                     {
                         self.client.send(Request::Pause);
+                    }
+                } else if s.phase == Phase::Ready {
+                    let start = RichText::new(l.t("Start the first backup", "Ξεκίνα το πρώτο backup")).strong();
+                    if ui.add(egui::Button::new(start).fill(ui.visuals().selection.bg_fill)).clicked() {
+                        self.client.send(Request::BackupNow { kind: JobKind::Files });
                     }
                 } else {
                     if self.form.s.system_image
@@ -616,6 +630,15 @@ impl App {
             }
         } else if let (Phase::Idle, Some(t)) = (s.phase, s.next_run) {
             ui.weak(format!("{} {}", l.t("Next backup:", "Επόμενο backup:"), when(l, t)));
+        } else if s.phase == Phase::Idle && s.history.files_ok.is_some() {
+            ui.weak(l.t(
+                "The next backup starts when you press the button.",
+                "Το επόμενο backup ξεκινά όταν πατήσεις το κουμπί.",
+            ));
+        } else if s.phase == Phase::Ready {
+            let place = l.t("The backups will go to the folder", "Τα backup θα μπουν στον φάκελο");
+            ui.label(format!("{place} {}", self.form.s.repository));
+            ui.weak(l.t("Nothing runs until you press the button.", "Δεν ξεκινά τίποτα μέχρι να πατήσεις το κουμπί."));
         }
         if let Some(e) = &s.history.last_error {
             ui.colored_label(BAD, format!("{} {e}", l.t("Last error:", "Τελευταίο σφάλμα:")));
@@ -863,14 +886,26 @@ impl App {
         });
         card(ui, |ui| {
             ui.strong(l.t("When", "Πότε"));
+            ui.radio_value(
+                &mut f.s.automatic,
+                true,
+                l.t("Automatically, after you start the first one", "Αυτόματα, αφού ξεκινήσεις εσύ το πρώτο"),
+            );
+            ui.radio_value(&mut f.s.automatic, false, l.t("Only when I press the button", "Μόνο όταν πατάω το κουμπί"));
             let mut number = |text: &str, v: &mut u32, min| {
                 ui.horizontal(|ui| {
                     ui.add(egui::DragValue::new(v).range(min..=1000));
                     ui.label(text);
                 });
             };
-            number(l.t("hours between file backups", "ώρες ανάμεσα στα backup αρχείων"), &mut f.s.interval_hours, 1);
-            if f.s.system_image {
+            if f.s.automatic {
+                number(
+                    l.t("hours between file backups", "ώρες ανάμεσα στα backup αρχείων"),
+                    &mut f.s.interval_hours,
+                    1,
+                );
+            }
+            if f.s.automatic && f.s.system_image {
                 number(
                     l.t("days between system images", "μέρες ανάμεσα στις εικόνες συστήματος"),
                     &mut f.s.system_image_days,
@@ -1193,6 +1228,8 @@ fn phase(l: Lang, s: &Status) -> (Color32, &'static str) {
     match s.phase {
         Phase::NeedsSetup => (WARN, l.t("Not set up yet", "Δεν έχει ρυθμιστεί ακόμα")),
         Phase::Idle if s.history.last_error.is_some() => (WARN, l.t("Will try again soon", "Θα ξαναδοκιμάσει σύντομα")),
+        Phase::Ready => (GOOD, l.t("Ready", "Έτοιμο")),
+        Phase::Idle if s.next_run.is_none() => (GOOD, l.t("Ready", "Έτοιμο")),
         Phase::Idle => (GOOD, l.t("Everything is backed up", "Όλα είναι στο backup")),
         Phase::WaitingForNas => (WARN, l.t("Waiting for the NAS", "Περιμένει το NAS")),
         Phase::WaitingForLegacy => {

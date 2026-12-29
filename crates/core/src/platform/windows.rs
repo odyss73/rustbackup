@@ -442,6 +442,7 @@ pub fn drives(sources: &[String]) -> Vec<Drive> {
             total,
             free,
             included,
+            backed_up: false,
         });
     }
     out

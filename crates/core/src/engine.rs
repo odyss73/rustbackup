@@ -73,9 +73,22 @@ enum Found {
     NoRepository,
 }
 
+/// Nothing was stored in this place yet, and the user decides when that begins.
+fn ready(h: &History) -> bool {
+    !h.started && h.files_ok.is_none() && h.unfinished.is_empty()
+}
+
+fn older(now: DateTime<Local>, t: Option<DateTime<Local>>, d: Days) -> bool {
+    t.is_none_or(|t| now - t >= d)
+}
+
 /// The first job that is due, in order of importance.
 fn due(now: DateTime<Local>, s: &Settings, h: &History) -> Option<JobKind> {
-    let older = |t: Option<DateTime<Local>>, d: Days| t.is_none_or(|t| now - t >= d);
+    if ready(h) {
+        return None;
+    }
+    // Without automatic backups only what the user started goes on
+    let older = |t, d| s.automatic && older(now, t, d);
     let cut = |k| h.unfinished.contains(&k);
     if cut(JobKind::Files) || older(h.files_ok, Days::hours(s.interval_hours.into())) {
         Some(JobKind::Files)
@@ -89,7 +102,7 @@ fn due(now: DateTime<Local>, s: &Settings, h: &History) -> Option<JobKind> {
 }
 
 fn next_run(s: &Settings, h: &History) -> Option<DateTime<Local>> {
-    h.files_ok.map(|t| t + Days::hours(s.interval_hours.into()))
+    h.files_ok.filter(|_| s.automatic).map(|t| t + Days::hours(s.interval_hours.into()))
 }
 
 fn same_network(n: &crate::config::Nas) -> bool {
@@ -305,7 +318,7 @@ impl Engine {
                 None => due(now, &config.settings, &s.history).map(Work::Scheduled),
             };
             if work.is_none() && !s.history.paused && !s.history.login_failed && !waiting {
-                s.phase = Phase::Idle;
+                s.phase = if ready(&s.history) { Phase::Ready } else { Phase::Idle };
             }
             (config, work)
         };
@@ -353,6 +366,14 @@ impl Engine {
                 self.update_history(|h| {
                     h.last_error = None;
                     h.unfinished.retain(|k| *k != kind);
+                    if kind == JobKind::Files {
+                        h.sources = Some(config.settings.sources.clone());
+                        // Old backups are removed and checked also when nothing runs by itself
+                        let every = Days::days(config.settings.retention.every_days.into());
+                        if !config.settings.automatic && older(Local::now(), h.maintenance_ok, every) {
+                            h.unfinished.push(JobKind::Maintenance);
+                        }
+                    }
                 });
                 return true;
             }
@@ -723,8 +744,17 @@ impl Engine {
             Request::Status => Response::Status(Box::new(self.status())),
             Request::Settings => Response::Settings(self.lock().config.as_ref().map(|c| Box::new(c.settings.clone()))),
             Request::Drives => {
-                let sources = self.lock().config.as_ref().map(|c| c.settings.sources.clone()).unwrap_or_default();
-                Response::Drives(platform::drives(&sources))
+                let (sources, stored) = {
+                    let s = self.lock();
+                    let sources = s.config.as_ref().map(|c| c.settings.sources.clone()).unwrap_or_default();
+                    let stored = s.history.files_ok.map(|_| s.history.sources.clone().unwrap_or(sources.clone()));
+                    (sources, stored.unwrap_or_default())
+                };
+                let mut drives = platform::drives(&sources);
+                for (d, old) in drives.iter_mut().zip(platform::drives(&stored)) {
+                    d.backed_up = d.root == old.root && old.included;
+                }
+                Response::Drives(drives)
             }
             Request::Log { kind, lines } => Response::Log(logs::tail(&self.paths.logs(), kind, lines.min(5000))),
             Request::Snapshots => {
@@ -742,8 +772,17 @@ impl Engine {
                 if kind == JobKind::Restore {
                     bail!("A restore needs a backup and a folder.");
                 }
+                if kind != JobKind::Files && ready(&self.lock().history) {
+                    bail!("Start with a backup of the files.");
+                }
                 self.request(Work::Scheduled(kind))?;
-                self.update_history(|h| h.paused = false);
+                self.update_history(|h| {
+                    h.paused = false;
+                    // It is remembered until it is done, also when the NAS is away now
+                    if !h.unfinished.contains(&kind) {
+                        h.unfinished.push(kind);
+                    }
+                });
                 Response::Ok
             }
             Request::Restore { snapshot, folder, target } => {
@@ -834,6 +873,7 @@ impl Engine {
         }
         settings.validate()?;
         let mut c = self.lock().config.clone().unwrap_or_default();
+        let new_login = nas.is_some() || self.lock().history.login_failed;
         if let Some(p) = nas {
             c.set_nas_password(&p)?;
         }
@@ -854,13 +894,16 @@ impl Engine {
             settings.repository = self.own_folder(&c, &settings)?;
         }
         let moved = !c.settings.repository.is_empty() && c.settings.repository_url() != settings.repository_url();
+        // The connection is tried whenever it may have changed
+        let new_nas = settings.nas.is_some() && (new_login || c.settings.nas != settings.nas);
+        let mut holds_backups = false;
         c.settings = settings;
         if moved {
             // It was loaded for the previous NAS
             c.route = None;
         }
-        if new_password || moved {
-            self.check_repository(&c, had_password && !moved)?;
+        if new_password || moved || new_nas {
+            holds_backups = self.check_repository(&c, had_password && !moved)?;
         }
         c.save(&self.paths)?;
         self.lock().config = Some(c);
@@ -870,7 +913,9 @@ impl Engine {
             h.last_error = None;
             if moved {
                 // Another repository starts its own history
-                *h = History { paused: h.paused, ..Default::default() };
+                // Only the address of the same backups may be new: then they go on by themselves
+                let started = holds_backups && !ready(h);
+                *h = History { paused: h.paused, started, ..Default::default() };
             }
         });
         self.nudge();
@@ -897,22 +942,32 @@ impl Engine {
         Ok((found, r))
     }
 
-    /// Refuses a password that does not open the backups that are already there. `replaces`:
-    /// it takes the place of a stored one, which would be lost.
-    fn check_repository(&self, c: &Config, replaces: bool) -> Result<()> {
-        match self.probe(c).map(|p| p.0) {
-            Ok(Found::Opens) => Ok(()),
-            Ok(Found::WrongPassword) => bail!("There are backups in this place already, and this encryption password does not open them. Nothing was changed."),
-            Ok(Found::NoRepository) if replaces && self.lock().history.files_ok.is_some() => {
-                bail!("The repository {} is missing. Nothing was changed.", c.settings.repository_url())
+    /// Tries the storage and the password before they are saved, and makes the folder on the
+    /// NAS. Returns whether there are backups. `replaces`: the password takes the place of a
+    /// stored one, which would be lost.
+    fn check_repository(&self, c: &Config, replaces: bool) -> Result<bool> {
+        let (found, r) = match self.probe(c) {
+            Ok(p) => p,
+            Err(e) if replaces || c.settings.nas.is_some() => {
+                return Err(e.context("Nothing was saved, because the storage could not be tried"));
             }
-            Ok(Found::NoRepository) => Ok(()),
-            Err(e) if replaces => {
-                Err(e.context("The encryption password could not be tried on the backups, so nothing was changed"))
+            // For example a USB disk that is not connected. The first backup tries it again
+            Err(_) => return Ok(false),
+        };
+        match found {
+            Found::Opens => {}
+            Found::WrongPassword => bail!("There are backups in this place already, and this encryption password does not open them. Nothing was saved."),
+            Found::NoRepository if replaces && self.lock().history.files_ok.is_some() => {
+                bail!("The repository {} is missing. Nothing was saved.", r.repository)
             }
-            // Nothing is lost, and the first backup tries it again
-            Err(_) => Ok(()),
+            Found::NoRepository if c.settings.nas.is_some() && !r.remote => {
+                std::fs::create_dir_all(&r.repository)
+                    .with_context(|| format!("Nothing was saved. Making the folder {}", r.repository))?;
+            }
+            Found::NoRepository => {}
         }
+        self.refresh_space(&r);
+        Ok(found == Found::Opens)
     }
 
     /// Gives the repository a new password. The old one is removed last, so whatever goes
@@ -1053,6 +1108,9 @@ impl Engine {
         let c = legacy::import(dir)?;
         c.settings.validate()?;
         c.repository_password_plain()?;
+        // It has been making backups, so they go on
+        let h = History { started: true, ..Default::default() };
+        write_atomic(&paths.history(), &serde_json::to_vec_pretty(&h)?)?;
         c.save(paths)
     }
 }
@@ -1068,8 +1126,9 @@ mod tests {
     #[test]
     fn files_come_first_then_image_then_maintenance() {
         let s = Settings { system_image: true, ..Default::default() };
-        let mut h = History::default();
         let now = Local::now();
+        assert_eq!(due(now, &s, &History::default()), None, "the user starts the first one");
+        let mut h = History { started: true, ..Default::default() };
         assert_eq!(due(now, &s, &h), Some(JobKind::Files));
         h.files_ok = at(1);
         assert_eq!(due(now, &s, &h), Some(JobKind::Image));
@@ -1081,6 +1140,15 @@ mod tests {
         assert_eq!(due(now, &s, &h), Some(JobKind::Files));
         let no_image = Settings { system_image: false, ..Default::default() };
         assert_eq!(due(now, &no_image, &History { files_ok: at(1), ..Default::default() }), Some(JobKind::Maintenance));
+    }
+
+    #[test]
+    fn without_automatic_backups_only_started_ones_go_on() {
+        let s = Settings { automatic: false, system_image: true, ..Default::default() };
+        let mut h = History { files_ok: at(1000), ..Default::default() };
+        assert_eq!((due(Local::now(), &s, &h), next_run(&s, &h)), (None, None));
+        h.unfinished.push(JobKind::Maintenance);
+        assert_eq!(due(Local::now(), &s, &h), Some(JobKind::Maintenance));
     }
 
     #[test]

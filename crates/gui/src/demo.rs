@@ -57,6 +57,7 @@ pub fn reply(r: &Request) -> Response {
                 total,
                 free,
                 included,
+                backed_up: included && root == "C:\\",
             };
             Response::Drives(vec![
                 d("C:\\", "Windows", "NTFS", 1000 * gb, 240 * gb, true),

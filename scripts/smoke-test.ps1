@@ -28,6 +28,10 @@ $open.Write([byte[]](1..100), 0, 100); $open.Flush($true)
 $env:RUSTBACKUP_REPO_PASSWORD = 'smoke-test-password'
 & $svc configure --repository "$root\repo" --source "$root\src"
 if ($LASTEXITCODE -ne 0) { throw 'configure failed' }
+Wait-For 'ready' { param($s) $s.phase -eq 'ready' } | Out-Null
+Start-Sleep -Seconds 5
+if ((Get-State).phase -ne 'ready' -or (Test-Path "$root\repo")) { throw 'It started without the user.' }
+& $svc backup
 $s = Wait-For 'backup' { param($s) $s.history.maintenance_ok -and -not $s.job }
 if ($s.history.last_warnings -ne 0) { & $svc log; throw 'Some files were not read.' }
 $open.Close()

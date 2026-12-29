@@ -97,5 +97,6 @@ pub fn drives(sources: &[String]) -> Vec<Drive> {
         total,
         free,
         included: !sources.is_empty(),
+        backed_up: false,
     }]
 }

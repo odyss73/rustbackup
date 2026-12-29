@@ -20,6 +20,8 @@ pub enum Phase {
     /// No configuration yet.
     #[default]
     NeedsSetup,
+    /// Set up, and waiting for the user to start the first backup.
+    Ready,
     Idle,
     /// A backup is due but the NAS is not on this network.
     WaitingForNas,
@@ -73,6 +75,10 @@ pub struct History {
     pub incomplete: bool,
     /// Started and not completed yet. These run again without waiting for their usual time.
     pub unfinished: Vec<JobKind>,
+    /// Backups may run although none was completed here yet.
+    pub started: bool,
+    /// What the last completed file backup covered. `None` before version 0.5.
+    pub sources: Option<Vec<String>>,
     pub paused: bool,
     pub login_failed: bool,
     pub last_error: Option<String>,
@@ -108,6 +114,9 @@ pub struct Drive {
     pub total: u64,
     pub free: u64,
     pub included: bool,
+    /// Part of the last completed backup.
+    #[serde(default)]
+    pub backed_up: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

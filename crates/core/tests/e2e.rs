@@ -63,6 +63,11 @@ impl Rig {
     fn configure(&self, password: Option<&str>) {
         self.engine.configure(self.settings(), None, password.map(String::from)).unwrap();
     }
+    /// Sets everything up and presses the button.
+    fn start(&self) {
+        self.configure(Some(PASSWORD));
+        self.ok(Request::BackupNow { kind: JobKind::Files });
+    }
     fn wait(&self, what: &str, f: impl Fn(&Status) -> bool) -> Status {
         let until = Instant::now() + Duration::from_secs(180);
         loop {
@@ -139,8 +144,8 @@ fn backs_up_maintains_and_restores() {
     fs::write(rig.src().join(name), "content").unwrap();
     fs::write(rig.src().join("no.skip"), "x").unwrap();
     assert_eq!(rig.wait("setup", |s| s.phase == Phase::NeedsSetup).history.files_ok, None);
-    rig.configure(Some(PASSWORD));
-    // Files first, then maintenance, without any request
+    rig.start();
+    // Files first, then maintenance without another request
     let s = rig.wait("maintenance", |s| s.history.maintenance_ok.is_some() && s.job.is_none());
     assert!(s.history.files_ok.is_some() && !s.history.incomplete && s.history.last_error.is_none(), "{s:#?}");
     assert!(s.next_run.is_some() && s.storage_free.is_some());
@@ -165,7 +170,7 @@ fn an_interrupted_backup_continues() {
         noise(&rig.src().join(format!("f{i}")), 16 << 20, 0x9E37_79B9 + i);
         total += 16 << 20;
     }
-    rig.configure(Some(PASSWORD));
+    rig.start();
     // Stop once a good part has reached the repository
     let data = rig.repo().join("data");
     rig.wait("some data", |_| data.is_dir() && size(&data) > total / 2);
@@ -194,7 +199,7 @@ fn an_interrupted_backup_continues() {
 #[test]
 fn resume_continues_a_backup_that_was_not_due_yet() {
     let Some(rig) = Rig::new() else { return };
-    rig.configure(Some(PASSWORD));
+    rig.start();
     fs::write(rig.src().join("a"), "a").unwrap();
     let first = rig.wait("first backups", |s| s.history.maintenance_ok.is_some() && s.phase == Phase::Idle);
     assert!(first.history.unfinished.is_empty());
@@ -226,7 +231,7 @@ fn resume_continues_a_backup_that_was_not_due_yet() {
 fn maintenance_keeps_files_and_image_of_the_same_day() {
     let Some(rig) = Rig::new() else { return };
     fs::write(rig.src().join("a"), "1").unwrap();
-    rig.configure(Some(PASSWORD));
+    rig.start();
     rig.wait("first run", |s| s.history.maintenance_ok.is_some() && s.job.is_none());
     let image = Command::new(&rig.restic)
         .args(["backup", "--quiet", "--tag", "system", "--stdin-filename", "system.wim", "--stdin-from-command", "--"])
@@ -249,7 +254,7 @@ fn maintenance_keeps_files_and_image_of_the_same_day() {
 fn a_wrong_password_or_a_lost_repository_never_starts_over() {
     let Some(rig) = Rig::new() else { return };
     fs::write(rig.src().join("a"), "1").unwrap();
-    rig.configure(Some(PASSWORD));
+    rig.start();
     rig.wait("first run", |s| s.history.maintenance_ok.is_some() && s.job.is_none());
 
     // Another password does not replace the one that opens the backups
@@ -285,7 +290,7 @@ fn the_password_changes_and_old_backups_stay() {
     fs::write(rig.src().join("a"), "1").unwrap();
     let change = |rig: &Rig, new: &str| rig.engine.handle(Request::ChangePassword { new: new.into() });
     assert!(!rig.engine.status().password_set);
-    rig.configure(Some(PASSWORD));
+    rig.start();
     assert!(rig.engine.status().password_set);
     let first = rig.wait("first run", |s| s.history.maintenance_ok.is_some() && s.job.is_none());
 
@@ -330,4 +335,44 @@ fn a_new_pc_needs_the_password_of_backups_that_exist() {
     rig.ok(Request::ChangePassword { new: "a random new password".into() });
     let e = rig.engine.configure(rig.settings(), None, None).unwrap_err();
     assert!(e.to_string().contains("does not open them"), "{e}");
+}
+
+fn drive(rig: &Rig) -> Drive {
+    match rig.engine.handle(Request::Drives) {
+        Response::Drives(mut d) => d.remove(0),
+        r => panic!("{r:?}"),
+    }
+}
+
+#[test]
+fn the_user_starts_the_first_backup() {
+    let Some(mut rig) = Rig::new() else { return };
+    fs::write(rig.src().join("a"), "1").unwrap();
+    rig.configure(Some(PASSWORD));
+    rig.wait("ready", |s| s.phase == Phase::Ready);
+    rig.restart();
+    sleep(Duration::from_secs(2));
+    let s = rig.engine.status();
+    assert!(s.phase == Phase::Ready && s.job.is_none() && s.next_run.is_none(), "{s:#?}");
+    assert!(!rig.repo().exists() && !drive(&rig).backed_up);
+    assert!(matches!(rig.engine.handle(Request::BackupNow { kind: JobKind::Image }), Response::Error(_)));
+
+    rig.ok(Request::BackupNow { kind: JobKind::Files });
+    let s = rig.wait("both jobs", |s| s.history.maintenance_ok.is_some() && s.phase == Phase::Idle);
+    assert!(s.next_run.is_some());
+    if cfg!(unix) {
+        assert!(drive(&rig).backed_up);
+    }
+}
+
+#[test]
+fn without_automatic_backups_everything_waits_for_the_user() {
+    let Some(rig) = Rig::new() else { return };
+    fs::write(rig.src().join("a"), "1").unwrap();
+    let manual = Settings { automatic: false, ..rig.settings() };
+    rig.engine.configure(manual, None, Some(PASSWORD.into())).unwrap();
+    rig.ok(Request::BackupNow { kind: JobKind::Files });
+    // The check belongs to the backup that the user started
+    let s = rig.wait("both jobs", |s| s.history.maintenance_ok.is_some() && s.phase == Phase::Idle);
+    assert!(s.next_run.is_none() && s.history.unfinished.is_empty(), "{s:#?}");
 }

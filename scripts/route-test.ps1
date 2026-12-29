@@ -42,7 +42,22 @@ Start-Sleep -Seconds 5
 
 $env:RUSTBACKUP_REPO_PASSWORD = 'route-test-password'
 $env:RUSTBACKUP_NAS_PASSWORD = $password
-Invoke-Svc @('configure', '--repository', 'restic', '--source', "$root\src", '--nas', '192.0.2.10', 'RBROUTE', 'rbroute')
+$ErrorActionPreference = 'Continue'
+& $svc configure --repository restic --source "$root\src" --nas 192.0.2.10 RBROUTE rbroute 2>&1 | Out-Host
+$refused = $LASTEXITCODE -ne 0
+$ErrorActionPreference = 'Stop'
+Assert $refused 'settings with a NAS that does not answer are refused'
+Invoke-Svc @('configure', '--repository', 'restic', '--source', "$root\src", '--nas', '127.0.0.1', 'RBROUTE', 'rbroute')
+Wait-For 'waits for the user' { param($s) $s.phase -eq 'ready' -and $s.nas_online } | Out-Null
+# The computer leaves the network of the NAS
+Stop-Service rustbackup
+$config = "$env:ProgramData\rustbackup\config.json"
+$c = Get-Content $config -Raw | ConvertFrom-Json
+$c.nas.host = '192.0.2.10'; $c.nas.mac = $null
+[IO.File]::WriteAllText($config, ($c | ConvertTo-Json -Depth 5))
+Start-Service rustbackup
+Start-Sleep -Seconds 3
+Invoke-Svc @('backup')
 Wait-For 'waits without a route' { param($s) $s.phase -eq 'waiting_for_nas' } | Out-Null
 
 # --- Tailscale ---
@@ -87,6 +102,10 @@ function Get-Folder {
 }
 Invoke-Svc @('configure', '--repository', '""', '--source', "$root\src", '--nas', '127.0.0.1', 'RBROUTE', 'rbroute')
 Assert ((Get-Folder) -eq $pc) "the folder is named after the computer ($(Get-Folder))"
+Assert (Test-Path "$root\share\$pc" -PathType Container) 'saving makes the folder'
+Wait-For 'ready, without a backup' { param($s) $s.phase -eq 'ready' -and -not $s.job } | Out-Null
+Assert (-not (Test-Path "$root\share\$pc\config")) 'nothing is stored before the user starts it'
+Invoke-Svc @('backup')
 Wait-For 'backup into it' { param($s) $s.history.files_ok -and $s.history.maintenance_ok -and -not $s.job } | Out-Null
 Assert (Test-Path "$root\share\$pc\config") 'the repository is in that folder'
 $note = "$root\share\restore-kit\computers\$pc.json"

@@ -19,6 +19,10 @@
 
 ## Jobs
 
+In a new place nothing runs until the user starts the first backup (phase `ready`). Saving the
+settings only tries the storage and makes the folder on the NAS. With `automatic` off, a job runs
+only when the user starts it, and maintenance follows such a backup when it is due.
+
 `engine.rs` has one loop on one thread. Each turn it picks the first job that is due:
 files, then system image, then maintenance. Two jobs therefore never compete for the disk.
 

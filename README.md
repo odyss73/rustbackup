@@ -37,7 +37,10 @@ Your backups are ordinary restic repositories, so you can open them without rust
 
 1. Download **[rustbackup-setup.exe](https://github.com/odyss73/rustbackup/releases/latest/download/rustbackup-setup.exe)**.
 2. Double-click it and allow the changes when Windows asks.
-3. Open **rustbackup** from the Start menu and fill in the settings.
+3. Open **rustbackup** from the Start menu and fill in the settings. **Save** tries the
+   connection to the NAS and makes a folder for this PC. No backup starts yet.
+4. Press **Start the first backup** when it suits you. Later ones run by themselves, unless you
+   choose **Only when I press the button** in the settings.
 
 Run a newer `rustbackup-setup.exe` to update. Your settings, history and backups stay.
 To remove the program, use **Settings > Apps** in Windows. The backups are left alone.

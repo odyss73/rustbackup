@@ -49,6 +49,8 @@ pub struct Settings {
     pub nas: Option<Nas>,
     pub sources: Vec<String>,
     pub excludes: Vec<String>,
+    /// Backups run by themselves once the user has started the first one.
+    pub automatic: bool,
     pub interval_hours: u32,
     pub system_image: bool,
     pub system_image_days: u32,
@@ -67,6 +69,7 @@ impl Default for Settings {
             nas: None,
             sources: if cfg!(windows) { vec![r"C:\".into()] } else { vec![] },
             excludes: default_excludes(),
+            automatic: true,
             interval_hours: 20,
             system_image: false,
             system_image_days: 7,
