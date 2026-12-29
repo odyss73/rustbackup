@@ -11,7 +11,9 @@ param(
     [int]$Disk = -1,
     [string]$Id = '',
     # For the automatic tests: write to this virtual disk instead of a USB stick
-    [int]$TestDisk = -1
+    [int]$TestDisk = -1,
+    # For the automatic tests: only look for the recovery system
+    [switch]$TestRecovery
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -30,7 +32,7 @@ function Report($Values) {
     try { [Console]::Out.WriteLine($json) } catch { }
 }
 
-$StepCount = if ($ExportDrivers) { 4 } else { 11 }
+$StepCount = if ($ExportDrivers) { 4 } else { 12 }
 $StepNumber = 0
 $Clock = [Diagnostics.Stopwatch]::StartNew()
 
@@ -142,26 +144,72 @@ function Save-Drivers($Storage) {
     Remove-Item -LiteralPath $tmp -Recurse -Force
 }
 
+# Copies this recovery system and says whether it can be used
+function Copy-IfGood([string]$File) {
+    try {
+        if (-not (Test-Path -LiteralPath $File)) { return $false }
+        Copy-Item -LiteralPath $File -Destination $Wim -Force
+        (Get-Item -LiteralPath $Wim -Force).Attributes = 'Normal'
+        # 9: 64-bit Intel and AMD
+        return (Get-WindowsImage -ImagePath $Wim -Index 1).Architecture -eq 9
+    } catch { return $false }
+}
+
+# Looks on one partition, which often has no letter. $Folder is where Windows says that it is
+function Copy-FromPartition($Part, [string]$Folder) {
+    $mnt = Join-Path $Work 'winre-partition'
+    $hidden = -not [int][char]$Part.DriveLetter
+    try {
+        if ($hidden) {
+            New-Item -ItemType Directory -Path $mnt -Force | Out-Null
+            $Part | Add-PartitionAccessPath -AccessPath $mnt
+            $top = $mnt
+        } else { $top = "$($Part.DriveLetter):" }
+        if ($Folder) { return Copy-IfGood "$top$Folder\Winre.wim" }
+        $files = @("$top\Windows\System32\Recovery\Winre.wim")
+        $files += Get-ChildItem -LiteralPath "$top\Recovery" -Recurse -File -Force -Filter Winre.wim -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | ForEach-Object { $_.FullName }
+        foreach ($f in $files) { if (Copy-IfGood $f) { return $true } }
+        return $false
+    } catch { return $false }
+    finally { if ($hidden) { $Part | Remove-PartitionAccessPath -AccessPath $mnt -ErrorAction SilentlyContinue } }
+}
+
 function Copy-WinRe {
     # The recovery system that belongs to this Windows. Nothing has to be downloaded.
-    $direct = Join-Path $env:SystemRoot 'System32\Recovery\Winre.wim'
-    if (Test-Path -LiteralPath $direct) { Copy-Item -LiteralPath $direct -Destination $Wim -Force }
-    else {
-        $info = (& reagentc.exe /info) -join "`n"
-        if ($info -notmatch 'harddisk(\d+)\\partition(\d+)(\\[^\r\n]+)') { throw 'Windows RE was not found on this PC (reagentc /info).' }
-        $disk = [int]$Matches[1]; $number = [int]$Matches[2]; $dir = $Matches[3].Trim()
-        $part = Get-Partition -DiskNumber $disk -PartitionNumber $number
-        if ([int][char]$part.DriveLetter) {
-            Copy-Item -LiteralPath ('{0}:{1}\Winre.wim' -f $part.DriveLetter, $dir) -Destination $Wim -Force
-        } else {
-            $mnt = Join-Path $Work 'winre-partition'
-            New-Item -ItemType Directory -Path $mnt -Force | Out-Null
-            $part | Add-PartitionAccessPath -AccessPath $mnt
-            try { Copy-Item -LiteralPath ($mnt + $dir + '\Winre.wim') -Destination $Wim -Force }
-            finally { $part | Remove-PartitionAccessPath -AccessPath $mnt }
+    if (Copy-IfGood (Join-Path $env:SystemRoot 'System32\Recovery\Winre.wim')) { return }
+    # Left behind when an earlier run was ended
+    $mnt = Join-Path $Work 'winre-partition'
+    $parts = @(Get-Partition -ErrorAction SilentlyContinue)
+    $parts | Where-Object { $_.AccessPaths -contains "$mnt\" } | Remove-PartitionAccessPath -AccessPath $mnt -ErrorAction SilentlyContinue
+
+    $info = try { (& reagentc.exe /info) -join "`n" } catch { '' }
+    if ($info -match 'harddisk(\d+)\\partition(\d+)(\\[^\r\n]+)') {
+        $number = [int]$Matches[1], [int]$Matches[2]; $folder = $Matches[3].Trim()
+        $part = $parts | Where-Object { $_.DiskNumber -eq $number[0] -and $_.PartitionNumber -eq $number[1] } | Select-Object -First 1
+        if ($part -and (Copy-FromPartition $part $folder)) { return }
+    }
+    # Turned off, or Windows lost track of it. The file is often still on a partition
+    $usb = @(Get-Disk | Where-Object { $_.BusType -eq 'USB' } | ForEach-Object { $_.Number })
+    foreach ($part in $parts | Where-Object { $usb -notcontains $_.DiskNumber -and 'System', 'Reserved' -notcontains $_.Type }) {
+        if (Copy-FromPartition $part '') { return }
+    }
+    # An opened Windows ISO, DVD or installation stick has it inside its image of Windows
+    $out = Join-Path $Work 'from-setup'
+    foreach ($drive in [IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady }) {
+        foreach ($name in 'install.wim', 'install.esd') {
+            $image = Join-Path $drive.Name "sources\$name"
+            if (-not (Test-Path -LiteralPath $image)) { continue }
+            try {
+                Invoke-Checked (Join-Path $App 'tools\wimlib\wimlib-imagex.exe') @('extract', $image, '1',
+                    '/Windows/System32/Recovery/Winre.wim', "--dest-dir=$out", '--no-acls', '--no-attributes') | Out-Null
+                if (Copy-IfGood (Join-Path $out 'Winre.wim')) { return }
+            } catch { }
+            finally { if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force } }
         }
     }
-    (Get-Item -LiteralPath $Wim -Force).Attributes = 'Normal'
+    # The panel explains this one
+    throw 'no-recovery-system'
 }
 
 function Test-StartDriver([string]$Inf) {
@@ -171,9 +219,7 @@ function Test-StartDriver([string]$Inf) {
 
 function New-BootImage($Storage, [string]$Drivers) {
     Start-Step 'image-open'
-    if (Get-WindowsImage -Mounted | Where-Object { $_.Path -eq $Mount }) { Dismount-WindowsImage -Path $Mount -Discard | Out-Null }
     New-Item -ItemType Directory -Path $Mount -Force | Out-Null
-    Copy-WinRe
     Invoke-Dism '/Mount-Image', "/ImageFile:$Wim", '/Index:1', "/MountDir:$Mount"
     $saved = $false
     try {
@@ -342,6 +388,10 @@ function New-Stick {
     if (-not (Test-Path -LiteralPath (Join-Path $App 'tools\wimlib\wimlib-imagex.exe'))) { throw 'wimlib is missing. Install rustbackup again.' }
     # A wrong choice should show now and not after minutes
     $stick = Select-Stick
+    # Not every PC has it, so this comes before the long work too
+    Start-Step 'image-find'
+    if (Get-WindowsImage -Mounted | Where-Object { $_.Path -eq $Mount }) { Dismount-WindowsImage -Path $Mount -Discard | Out-Null }
+    Copy-WinRe
     Start-Step 'connect'
     $storage = Open-Storage
     # Refreshes this PC every time, so that one forgotten step does not matter here
@@ -373,6 +423,11 @@ $lock = New-Object Threading.Mutex($false, 'Global\rustbackup-usb')
 try {
     if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Only 64-bit Intel and AMD PCs are supported.' }
     if ($ListSticks) { Show-Sticks }
+    elseif ($TestRecovery) {
+        New-Item -ItemType Directory -Path $Work -Force | Out-Null
+        Copy-WinRe
+        Report @{ finished = $true }
+    }
     else {
         # A program that ended without giving the lock back does not hold it any more
         try { $mine = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $mine = $true }

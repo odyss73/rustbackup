@@ -42,9 +42,61 @@ foreach ($d in Get-WindowsDriver -Online) {
     $name = Split-Path $d.OriginalFileName -Leaf
     if ($large -notcontains $d.ClassName) { Assert ($there -contains $name) "driver $name ($($d.ClassName))" }
 }
+
+# --- a PC whose recovery system is not where Windows says ---
+$wimlib = "$app\tools\wimlib\wimlib-imagex.exe"
+$found = "$env:ProgramData\rustbackup\usb\boot.wim"
+$first = Invoke-Script '-TestRecovery'
+Assert ($first.code -eq 0) 'the recovery system is found'
+$keep = "$root\keep.wim"
+Move-Item $found $keep
+$sum = (Get-FileHash $keep).Hash
+$real = "$env:SystemRoot\System32\Recovery\Winre.wim"
+$had = Test-Path $real
+if ($had) { takeown /f $real | Out-Null; icacls $real /grant '*S-1-5-32-544:F' | Out-Null; attrib -s -h -r $real; Move-Item $real "$root\real.wim" }
+reagentc /disable | Out-Host
+if (Test-Path $real) { attrib -s -h -r $real; Move-Item $real "$root\off.wim" }
+$none = Invoke-Script '-TestRecovery'
+Assert ($none.code -eq 1 -and $none.reports[-1].error -eq 'no-recovery-system') 'a missing recovery system is said'
+$none = Invoke-Script '-TestDisk', "$disk"
+Assert ($none.reports[-1].error -eq 'no-recovery-system' -and @($none.reports | Where-Object { $_.step }).Count -eq 1) 'it is said in the first step'
+
+$other = "$root\recovery.vhdx"
+Set-Content "$root\recovery.txt" "create vdisk file=$other maximum=4000 type=expandable", 'attach vdisk', 'convert gpt',
+    'create partition primary', 'format quick fs=ntfs', 'assign letter=R'
+diskpart /s "$root\recovery.txt" | Out-Host
+New-Item -ItemType Directory 'R:\Recovery\WindowsRE' -Force | Out-Null
+Set-Content 'R:\Recovery\WindowsRE\Winre.wim' 'damaged'
+$none = Invoke-Script '-TestRecovery'
+Assert ($none.code -eq 1) 'a damaged recovery system is not used'
+Copy-Item $keep 'R:\Recovery\WindowsRE\Winre.wim' -Force
+$number = (Get-DiskImage -ImagePath $other | Get-Disk).Number
+$part = Get-Partition -DriveLetter R
+Set-Content "$root\hide.txt" "select disk $number", "select partition $($part.PartitionNumber)", 'remove letter=R',
+    'set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac', 'gpt attributes=0x8000000000000001'
+diskpart /s "$root\hide.txt" | Out-Host
+$hidden = Invoke-Script '-TestRecovery'
+Assert ($hidden.code -eq 0 -and (Get-FileHash $found).Hash -eq $sum) 'it is found on a hidden partition'
+$now = Get-Partition -DiskNumber $number -PartitionNumber $part.PartitionNumber
+Assert (-not ($now.AccessPaths -match 'winre-partition')) 'the hidden partition is hidden again'
+Dismount-DiskImage -ImagePath $other | Out-Null
+
+$setup = "$root\setup"
+New-Item -ItemType Directory "$setup\Windows\System32\Recovery" -Force | Out-Null
+Copy-Item $keep "$setup\Windows\System32\Recovery\Winre.wim"
+New-Item -ItemType Directory "$root\iso\sources" -Force | Out-Null
+subst S: "$root\iso"
+& $wimlib capture $setup "$root\iso\sources\install.esd" Setup --solid --compress=LZMS:20 --quiet
+if ($LASTEXITCODE -ne 0) { throw 'capture failed' }
+$iso = Invoke-Script '-TestRecovery'
+Assert ($iso.code -eq 0 -and (Get-FileHash $found).Hash -eq $sum) 'it is found in an opened Windows ISO'
+
+# The stick itself is made from that one
 $made = Invoke-Script '-TestDisk', "$disk"
-Assert-Steps $made 11
+Assert-Steps $made 12
 Assert (@($made.reports | Where-Object { $null -ne $_.percent }).Count -ge 6) 'the long steps show a percentage'
+subst S: /d
+if ($had) { Move-Item "$root\real.wim" $real }
 $u = (Get-Partition -DiskNumber $disk | Where-Object { [int][char]$_.DriveLetter }).DriveLetter
 foreach ($f in 'EFI\Boot\bootx64.efi', 'EFI\Microsoft\Boot\BCD', 'boot\boot.sdi', 'sources\boot.wim', 'rustbackup-usb.tag', "restore-kit\drivers\$env:COMPUTERNAME\computer.json") {
     Assert (Test-Path "${u}:\$f") $f

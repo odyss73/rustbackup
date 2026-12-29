@@ -80,6 +80,9 @@ pub enum Why {
     Error(String),
 }
 
+/// What the script says when it has nothing to make the stick from.
+const NO_RECOVERY: &str = "no-recovery-system";
+
 const QUIET: Duration = Duration::from_secs(8 * 60);
 
 struct Run {
@@ -447,6 +450,18 @@ fn why(l: Lang, w: &Why) -> String {
                  και δοκίμασε ξανά.",
             )
             .into(),
+        Why::Error(e) if e == NO_RECOVERY => l
+            .t(
+                "This PC does not have the recovery system of Windows (Windows RE), which the stick is made from. \
+                 Nothing was erased.\n\n\
+                 Make the stick on another of your PCs that has rustbackup: the same stick serves all of them. \
+                 Or double-click a Windows 11 ISO file, so that it opens as a drive, and try again here.",
+                "Αυτός ο υπολογιστής δεν έχει το σύστημα αποκατάστασης των Windows (Windows RE), από το οποίο \
+                 φτιάχνεται το USB. Δεν σβήστηκε τίποτα.\n\n\
+                 Φτιάξε το USB σε άλλον υπολογιστή σου που έχει rustbackup: το ίδιο USB κάνει για όλους. Ή κάνε \
+                 διπλό κλικ σε ένα αρχείο ISO των Windows 11, ώστε να ανοίξει σαν δίσκος, και δοκίμασε ξανά εδώ.",
+            )
+            .into(),
         Why::Error(e) => e.clone(),
     }
 }
@@ -458,6 +473,9 @@ fn step_name(l: Lang, step: &str) -> &'static str {
         "drivers-copy" => l.t("Collecting the drivers", "Συγκέντρωση των drivers"),
         "drivers-send" => l.t("Sending the drivers to the backups", "Αποστολή των drivers στον χώρο των backup"),
         "drivers-fetch" => l.t("Fetching the drivers of all PCs", "Λήψη των drivers όλων των υπολογιστών"),
+        "image-find" => {
+            l.t("Looking for the recovery system of Windows", "Αναζήτηση του συστήματος αποκατάστασης των Windows")
+        }
         "image-open" => {
             l.t("Opening the recovery system of Windows", "Άνοιγμα του συστήματος αποκατάστασης των Windows")
         }
@@ -629,6 +647,15 @@ mod tests {
             u.event(last, Lang(false));
             u.event(UsbEvent::End(Ok(())), Lang(false));
             assert!(u.run.unwrap().end.unwrap().0.is_err());
+        }
+    }
+
+    #[test]
+    fn a_pc_without_a_recovery_system_gets_advice() {
+        let script = include_str!("../../../scripts/restore-usb.ps1");
+        assert!(script.contains(&format!("throw '{NO_RECOVERY}'")));
+        for greek in [false, true] {
+            assert!(why(Lang(greek), &Why::Error(NO_RECOVERY.into())).contains("ISO"));
         }
     }
 

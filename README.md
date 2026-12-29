@@ -96,6 +96,8 @@ One USB stick serves all PCs that back up to the same share or drive. Each PC ne
 2. On one PC, connect a USB stick of 8 GB or more, choose it in the panel and create it.
    Everything on it is erased.
    Create it again after you add a PC.
+   If the panel says that this PC has no Windows RE, use another PC, or double-click a Windows 11
+   ISO file so that it opens as a drive, and try again.
 3. To restore, start the PC from the stick. It asks for the NAS password, shows the computers
    that have a backup, and asks for the encryption password of the one you choose. Then you
    choose the backups and the disk, and type `ERASE` and the number of the disk.
