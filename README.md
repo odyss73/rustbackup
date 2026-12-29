@@ -67,15 +67,14 @@ Choose one in the settings. A Windows share is the default.
 | SFTP (SSH) | Encrypted. The password goes only to the server that you saved |
 | FTPS, WebDAV over HTTPS | Encrypted. The settings can accept a certificate that the NAS made itself |
 | FTP, WebDAV over HTTP | The NAS password travels unencrypted. The backups themselves are always encrypted |
-| NFS | No password. Needs the NFS client of Windows, which Windows Home does not have |
 
-TFTP and the rsync protocol cannot hold these backups: TFTP can neither list nor delete files, and
-rsync copies whole folders but does not serve parts of files. A NAS with rsync over SSH usually has
-SFTP too.
+NFS is left out: in the tests, the NFS client of Windows failed to write, and it opened a Windows
+share of the same name instead of the NFS one. TFTP and the rsync protocol cannot hold these
+backups: TFTP can neither list nor delete files, and rsync does not serve parts of files. A NAS with
+rsync over SSH usually has SFTP too.
 
 ## Limits
 
-- The restore USB cannot use NFS. It asks for the same folder as a Windows share or through SFTP.
 - The JSON file with another way to the NAS works only with a Windows share.
 
 - One PC per folder. On a NAS, every PC makes its own one, named after the PC, so all of them can

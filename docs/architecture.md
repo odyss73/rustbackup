@@ -51,7 +51,7 @@ route, or wait.
 
 ## Protocols
 
-`Nas::protocol` in `config.rs` names the protocol. Windows opens SMB and NFS as folders. For the
+`Nas::protocol` in `config.rs` names the protocol. Windows opens a share as a folder. For the
 others `remote.rs` starts rclone: restic talks to `rclone serve restic`, and `Storage` in
 `restore_kit.rs` reads and writes the few files that rustbackup keeps next to the repositories.
 

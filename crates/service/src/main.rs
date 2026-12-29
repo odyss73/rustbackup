@@ -34,7 +34,7 @@ rustbackup-service - background backup service
                            computer gets its own folder in the share
       --source PATH        repeat for each folder or drive
       --nas HOST SHARE USER
-      --protocol NAME      smb (default), sftp, ftps, ftp, webdavs, webdav or nfs. SHARE is
+      --protocol NAME      smb (default), sftp, ftps, ftp, webdavs or webdav. SHARE is
                            then a folder on the server and may be empty
       --port NUMBER        only if it is not the usual one
       --any-certificate    ftps, webdavs: accept a certificate that the NAS made itself
@@ -189,8 +189,7 @@ fn open_storage() -> Result<()> {
             println!("{}", serde_json::json!({ "root": null, "nas": c.settings.nas }));
             return Ok(());
         }
-        let password = if n.protocol.has_login() { c.nas_password_plain()? } else { String::new() };
-        platform::connect_share(n, &password)?;
+        platform::connect_share(n, &c.nas_password_plain()?)?;
     }
     let root = restore_kit::storage_root(&c.settings).context("The repository is not on a share or in a folder.")?;
     println!("{}", serde_json::json!({ "root": root, "nas": c.settings.nas }));

@@ -454,10 +454,7 @@ impl Engine {
         let Some(n) = &nas else { return Ok(()) };
         let tried = match self.rclone(config)? {
             Some(r) => r.check(),
-            None => {
-                let password = if n.protocol.has_login() { config.nas_password_plain()? } else { String::new() };
-                platform::connect_share(n, &password)
-            }
+            None => platform::connect_share(n, &config.nas_password_plain()?),
         };
         tried.map_err(|e| match e {
             ShareError::Login(t) => Failure::Login(t),
@@ -933,7 +930,7 @@ impl Engine {
         if c.repository_password.is_empty() {
             bail!("The encryption password is missing.");
         }
-        if settings.nas.as_ref().is_some_and(|n| n.protocol.has_login()) && c.nas_password.is_empty() {
+        if settings.nas.is_some() && c.nas_password.is_empty() {
             bail!("The NAS password is missing.");
         }
         if let Some(n) = &mut settings.nas {
@@ -944,9 +941,6 @@ impl Engine {
                 n.host_key = None;
             } else if n.host_key.is_none() || !same {
                 n.host_key = Some(remote::host_key(&n.host, n.port()).context("Nothing was saved")?);
-            }
-            if n.protocol == Protocol::Nfs {
-                platform::enable_nfs().context("Nothing was saved")?;
             }
         }
         // The connection is tried whenever it may have changed
