@@ -64,10 +64,10 @@ $n = @(((& $svc snapshots) -join "`n") | ConvertFrom-Json | ForEach-Object { $_ 
 Assert ($n -eq 2) "both backups are in the same repository ($n)"
 
 # --- the same through the panel's own helper, which starts elevated from the settings page ---
-function Invoke-Panel([string]$Job) {
-    $p = Start-Process (Join-Path $app 'rustbackup.exe') -ArgumentList '--route', $Job -PassThru
+function Invoke-Panel([string]$Job, [string]$Flag = '--route') {
+    $p = Start-Process (Join-Path $app 'rustbackup.exe') -ArgumentList $Flag, $Job -PassThru
     $null = $p.Handle
-    if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "FAILED: panel --route $Job shows an error" }
+    if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "FAILED: panel $Flag $Job shows an error" }
     $p.ExitCode
 }
 Assert ((Invoke-Panel 'remove') -eq 0) 'the panel removes the route'
@@ -92,5 +92,29 @@ Assert (Test-Path "$root\share\$pc\config") 'the repository is in that folder'
 $note = "$root\share\restore-kit\computers\$pc.json"
 Assert ((Get-Content $note -Raw | ConvertFrom-Json).repository -eq $pc) 'the restore USB can name it'
 Write-Host "id: $((Get-Content $note -Raw | ConvertFrom-Json).id)"
+
+# --- the encryption password is safe from accidents, and the panel's own helper changes it ---
+function Test-Password([string]$Password) {
+    $env:RESTIC_PASSWORD = $Password
+    & $restic cat config --no-lock --quiet -r "$root\share\$pc" 2>$null | Out-Null
+    $LASTEXITCODE -eq 0
+}
+$ErrorActionPreference = 'Continue'
+$env:RUSTBACKUP_REPO_PASSWORD = 'typed by accident'
+$answer = (& $svc configure --repository $pc 2>&1) -join ' '
+$refused = $LASTEXITCODE -ne 0
+$ErrorActionPreference = 'Stop'
+Assert ($refused -and $answer -match 'does not open them') 'a wrong password is refused'
+$new = 'k7m2x-9qwer-tyupa-sdfgh-jkzxc'
+$request = "$root\share\request 1.json"
+@{ cmd = 'change_password'; new = $new } | ConvertTo-Json -Compress | Set-Content -LiteralPath $request -Encoding ASCII
+Assert ((Invoke-Panel "`"$request`"" '--request') -eq 0) 'the panel changes the password'
+Assert (-not (Test-Path $request)) 'the request is deleted'
+Assert (Test-Password $new) 'the new password opens the backups'
+Assert (-not (Test-Password 'route-test-password')) 'the old password does not'
+Assert (-not (Test-Path "$env:ProgramData\rustbackup\new-password.txt")) 'no password file stays behind'
+$before = Get-Date
+Invoke-Svc @('backup')
+Wait-For 'a backup with the new password' { param($s) -not $s.job -and [datetime]$s.history.files_ok -gt $before } | Out-Null
 Remove-NetIPAddress -IPAddress $ip -Confirm:$false
 Write-Host 'Route test OK'

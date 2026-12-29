@@ -16,7 +16,7 @@ use std::ffi::OsString;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_secs(30);
@@ -61,6 +61,16 @@ pub struct Engine {
     /// Freezes the running job.
     hold: AtomicBool,
     stop: AtomicBool,
+    /// Held while a job is chosen and runs, and while the password of the repository changes.
+    working: Mutex<()>,
+}
+
+/// What a password finds in the place of the repository.
+#[derive(Clone, Copy, PartialEq)]
+enum Found {
+    Opens,
+    WrongPassword,
+    NoRepository,
 }
 
 /// The first job that is due, in order of importance.
@@ -128,6 +138,17 @@ fn check_restore(r: &RestoreJob) -> Result<()> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| r.target.clone()),
+    }
+    Ok(())
+}
+
+fn check_password(p: &str) -> Result<()> {
+    if p.chars().count() < MIN_PASSWORD {
+        bail!("The encryption password needs at least {MIN_PASSWORD} characters.");
+    }
+    // restic drops them where it reads a password from a file, and nobody sees them on paper
+    if p.trim() != p || p.chars().any(char::is_control) {
+        bail!("The encryption password cannot start or end with a space.");
     }
     Ok(())
 }
@@ -224,6 +245,7 @@ impl Engine {
             cancel: AtomicBool::new(false),
             hold: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            working: Mutex::new(()),
         }))
     }
 
@@ -259,6 +281,7 @@ impl Engine {
 
     /// Picks and runs one job. Returns false when there was nothing to do.
     fn step(&self) -> bool {
+        let _working = self.working.lock().unwrap_or_else(|e| e.into_inner());
         let now = Local::now();
         let (config, work) = {
             let mut s = self.lock();
@@ -687,6 +710,7 @@ impl Engine {
             storage_total: s.space.map(|v| v.1),
             on_ac_power: platform::on_ac_power(),
             keep_display_on: settings.is_some_and(|c| c.keep_display_on),
+            password_set: s.config.as_ref().is_some_and(|c| !c.repository_password.is_empty()),
         }
     }
 
@@ -745,6 +769,10 @@ impl Engine {
             }
             Request::Configure { settings, nas_password, repository_password } => {
                 self.configure(settings, nas_password, repository_password)?;
+                Response::Ok
+            }
+            Request::ChangePassword { new } => {
+                self.change_password(&new)?;
                 Response::Ok
             }
             Request::SetRoute { route } => {
@@ -809,11 +837,12 @@ impl Engine {
         if let Some(p) = nas {
             c.set_nas_password(&p)?;
         }
-        if let Some(p) = repo {
-            if p.chars().count() < MIN_PASSWORD {
-                bail!("The encryption password needs at least {MIN_PASSWORD} characters.");
-            }
-            c.set_repository_password(&p)?;
+        let had_password = !c.repository_password.is_empty();
+        // A stored password that cannot be decrypted has to be typed again
+        let new_password = repo.as_ref().is_some_and(|p| c.repository_password_plain().ok().as_ref() != Some(p));
+        if let Some(p) = &repo {
+            check_password(p)?;
+            c.set_repository_password(p)?;
         }
         if c.repository_password.is_empty() {
             bail!("The encryption password is missing.");
@@ -830,6 +859,9 @@ impl Engine {
             // It was loaded for the previous NAS
             c.route = None;
         }
+        if new_password || moved {
+            self.check_repository(&c, had_password && !moved)?;
+        }
         c.save(&self.paths)?;
         self.lock().config = Some(c);
         self.lock().retry_after = None;
@@ -841,6 +873,120 @@ impl Engine {
                 *h = History { paused: h.paused, ..Default::default() };
             }
         });
+        self.nudge();
+        Ok(())
+    }
+
+    /// Tries the password of `c` on its repository, wherever that is reachable now.
+    fn probe(&self, c: &Config) -> Result<(Found, Restic)> {
+        let access = reach(c);
+        match self.connect(c, &access) {
+            Ok(()) => {}
+            Err(Failure::Login(t)) => bail!("{t}"),
+            Err(Failure::Other(e)) => return Err(e),
+            Err(_) => bail!("The NAS is not on this network."),
+        }
+        let r = self.restic(c, &access)?;
+        let (code, _, err) = r.output(&["cat", "config", "--no-lock"])?;
+        let found = match code {
+            0 => Found::Opens,
+            restic::EXIT_WRONG_PASSWORD => Found::WrongPassword,
+            restic::EXIT_NO_REPOSITORY => Found::NoRepository,
+            _ => bail!("{}", restic::explain(code, &err)),
+        };
+        Ok((found, r))
+    }
+
+    /// Refuses a password that does not open the backups that are already there. `replaces`:
+    /// it takes the place of a stored one, which would be lost.
+    fn check_repository(&self, c: &Config, replaces: bool) -> Result<()> {
+        match self.probe(c).map(|p| p.0) {
+            Ok(Found::Opens) => Ok(()),
+            Ok(Found::WrongPassword) => bail!("There are backups in this place already, and this encryption password does not open them. Nothing was changed."),
+            Ok(Found::NoRepository) if replaces && self.lock().history.files_ok.is_some() => {
+                bail!("The repository {} is missing. Nothing was changed.", c.settings.repository_url())
+            }
+            Ok(Found::NoRepository) => Ok(()),
+            Err(e) if replaces => {
+                Err(e.context("The encryption password could not be tried on the backups, so nothing was changed"))
+            }
+            // Nothing is lost, and the first backup tries it again
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Gives the repository a new password. The old one is removed last, so whatever goes
+    /// wrong in between, the stored password opens the backups.
+    fn change_password(&self, new: &str) -> Result<()> {
+        check_password(new)?;
+        let until = Instant::now() + Duration::from_secs(20);
+        let _working = loop {
+            if self.lock().job.is_some() {
+                bail!("A job is running or paused. Let it finish before you change the encryption password.");
+            }
+            match self.working.try_lock() {
+                Ok(g) => break g,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(_) => bail!("rustbackup is busy. Try again in a minute."),
+            }
+        };
+        let old = self.lock().config.clone().context("Not configured yet.")?;
+        if old.repository_password_plain().is_ok_and(|p| p == new) {
+            bail!("This is the current encryption password.");
+        }
+        let mut c = old.clone();
+        c.set_repository_password(new)?;
+        let (found, with_new) = self.probe(&c).context("Nothing was changed")?;
+        let mut old_key = None;
+        match found {
+            // The stored one was wrong or older
+            Found::Opens => {}
+            Found::NoRepository if self.lock().history.files_ok.is_none() => {}
+            Found::NoRepository => bail!("The repository {} is missing. Nothing was changed.", with_new.repository),
+            Found::WrongPassword => {
+                let (found, with_old) = self.probe(&old).context("Nothing was changed")?;
+                if found != Found::Opens {
+                    bail!("The backups open neither with the stored encryption password nor with this one. Nothing was changed.");
+                }
+                old_key = Some(with_old.current_key()?);
+                let file = self.paths.data.join("new-password.txt");
+                write_atomic(&file, new.as_bytes()).context("Nothing was changed")?;
+                let added = with_old.output(&["key", "add", "--new-password-file", &file.to_string_lossy()]);
+                let removed = std::fs::remove_file(&file);
+                let (code, _, err) = added?;
+                if code != 0 {
+                    bail!("Nothing was changed. {}", restic::explain(code, &err));
+                }
+                removed.context("Removing the temporary password file")?;
+                if self.probe(&c)?.0 != Found::Opens {
+                    bail!("The new encryption password did not open the backups. The old one stays in use.");
+                }
+            }
+        }
+        c.save(&self.paths)?;
+        {
+            let mut s = self.lock();
+            s.config = Some(c);
+            s.retry_after = None;
+        }
+        self.update_history(|h| h.last_error = None);
+        let log = |t: &str| logs::write(&self.paths.logs(), JobKind::Files, t);
+        log("The encryption password was changed.");
+        if let Some(key) = old_key {
+            // Removes only locks of programs that no longer run
+            let _ = with_new.output(&["unlock"]);
+            let why = match with_new.output(&["key", "remove", &key]) {
+                Ok((0, ..)) => None,
+                Ok((code, _, err)) => Some(restic::explain(code, &err)),
+                Err(e) => Some(format!("{e:#}")),
+            };
+            if let Some(why) = why {
+                log(&format!("WARNING: the old encryption password still opens the backups too. {why}"));
+            }
+        }
         self.nudge();
         Ok(())
     }

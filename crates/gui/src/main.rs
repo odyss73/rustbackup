@@ -23,6 +23,9 @@ fn main() {
         if flag == "--route" {
             std::process::exit(client::elevated_route(job) as i32);
         }
+        if flag == "--request" {
+            std::process::exit(client::elevated_request(job) as i32);
+        }
     }
     // Many PCs have no usable OpenGL: virtual machines, remote sessions, missing graphics
     // drivers. Direct3D always works there, if necessary on the processor alone. It gets
@@ -120,6 +123,14 @@ struct Form {
     nas_password: String,
     repo_password: String,
     repo_password2: String,
+    /// Made here, so it is shown and does not have to be typed twice.
+    generated: bool,
+    /// The user says that the new password is kept outside this PC.
+    kept: bool,
+    /// Changing the password of existing backups.
+    changing: bool,
+    /// Where the backups are now, to notice when the user points to another place.
+    place: String,
     sources: String,
     excludes: String,
     loaded: bool,
@@ -127,9 +138,11 @@ struct Form {
 
 impl Form {
     fn load(&mut self, s: Settings) {
+        let place = s.repository_url();
         let n = s.nas.clone().unwrap_or_default();
         *self = Self {
             use_nas: s.nas.is_some(),
+            place,
             host: n.host,
             share: n.share,
             user: n.user,
@@ -140,6 +153,11 @@ impl Form {
             loaded: true,
             ..Default::default()
         };
+    }
+    fn forget_password(&mut self) {
+        self.repo_password.clear();
+        self.repo_password2.clear();
+        (self.generated, self.kept, self.changing) = (false, false, false);
     }
     fn settings(&self) -> Settings {
         let lines = |t: &str| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
@@ -177,6 +195,8 @@ struct App {
     awake: bool,
     was_running: bool,
     route_busy: bool,
+    /// Settings or a new password are on their way to the service.
+    saving: bool,
 }
 
 impl App {
@@ -220,6 +240,7 @@ impl App {
             awake: false,
             was_running: false,
             route_busy: false,
+            saving: false,
         }
     }
 
@@ -244,19 +265,37 @@ impl App {
                         self.client.send(Request::Drives);
                     }
                 }
-                Event::Failed(e) => self.notice = Some((BAD, e)),
+                Event::Failed(e) => {
+                    self.saving = false;
+                    self.notice = Some((BAD, e));
+                }
+                Event::Declined => {
+                    self.saving = false;
+                    self.notice = Some((WARN, declined(self.lang).into()));
+                }
+                Event::Refused => {
+                    self.saving = false;
+                    self.notice = Some((BAD, self.lang.t("Nothing changed.", "Δεν άλλαξε τίποτα.").into()));
+                }
+                Event::PasswordSaved(Err(e)) => self.notice = Some((BAD, e)),
+                Event::PasswordSaved(Ok(f)) => {
+                    let l = self.lang;
+                    let (color, t) = if client::on_system_drive(&f) {
+                        (WARN, l.t(
+                            "Saved, but on this PC. If its disk breaks, the password is lost too. Copy the file somewhere else as well:",
+                            "Αποθηκεύτηκε, αλλά σε αυτό το PC. Αν χαλάσει ο δίσκος του, χάνεται και ο κωδικός. Αντέγραψε το αρχείο και κάπου αλλού:",
+                        ))
+                    } else {
+                        (GOOD, l.t("The password is saved in", "Ο κωδικός αποθηκεύτηκε στο"))
+                    };
+                    self.notice = Some((color, format!("{t} {}", f.display())));
+                }
                 Event::Route(e) => {
                     self.route_busy = false;
                     let l = self.lang;
                     self.notice = match e {
                         RouteEvent::Nothing => None,
-                        RouteEvent::Declined => {
-                            let t = l.t(
-                                "Nothing changed: Windows did not get your permission.",
-                                "Δεν άλλαξε τίποτα: δεν δόθηκε άδεια στα Windows.",
-                            );
-                            Some((WARN, t.into()))
-                        }
+                        RouteEvent::Declined => Some((WARN, declined(l).into())),
                         RouteEvent::Works => {
                             let t = l.t(
                                 "It works: your backups open this way.",
@@ -292,16 +331,24 @@ impl App {
                     }
                     Response::Log(l) => self.log = l,
                     Response::NeedsAdmin => self.needs_admin = true,
-                    Response::Error(e) => self.notice = Some((BAD, e)),
+                    Response::Error(e) => {
+                        self.saving = false;
+                        self.notice = Some((BAD, e));
+                    }
                     Response::Ok => {
                         self.notice = Some((GOOD, self.lang.t("Done.", "Έγινε.").into()));
-                        self.form.nas_password.clear();
-                        self.form.repo_password.clear();
-                        self.form.repo_password2.clear();
                         self.client.send(Request::Drives);
-                        if self.page == Page::Settings && self.form.s.repository.trim().is_empty() {
-                            // The service has chosen a folder
-                            self.client.send(Request::Settings);
+                        if std::mem::take(&mut self.saving) {
+                            if !self.form.changing {
+                                // The service may have chosen a folder
+                                self.client.send(Request::Settings);
+                                self.form.nas_password.clear();
+                            }
+                            self.form.forget_password();
+                            // Until the next status arrives
+                            if let Some(Ok(s)) = &mut self.status {
+                                s.password_set = true;
+                            }
                         }
                     }
                     Response::Status(_) => {}
@@ -717,10 +764,11 @@ impl App {
             return;
         }
         let keep = l.t("unchanged when empty", "κενό = δεν αλλάζει");
-        let route = match &self.status {
-            Some(Ok(s)) => s.route.clone(),
-            _ => None,
+        let (route, password_set) = match &self.status {
+            Some(Ok(s)) => (s.route.clone(), s.password_set),
+            _ => (None, true),
         };
+        let mut password = None;
         let (busy, mut action) = (self.route_busy, None);
         let f = &mut self.form;
         card(ui, |ui| {
@@ -750,20 +798,7 @@ impl App {
                 r"E:\Backup"
             };
             field(ui, name, &mut f.s.repository, hint, false);
-            field(ui, l.t("Encryption password", "Κωδικός κρυπτογράφησης"), &mut f.repo_password, keep, true);
-            if !f.repo_password.is_empty() {
-                field(
-                    ui,
-                    l.t("Encryption password again", "Ξανά ο κωδικός κρυπτογράφησης"),
-                    &mut f.repo_password2,
-                    "",
-                    true,
-                );
-                ui.colored_label(WARN, l.t(
-                    "If this password is lost, the backups can never be opened. Keep it outside this PC.",
-                    "Αν χαθεί αυτός ο κωδικός, τα backup δεν ανοίγουν ποτέ. Φύλαξέ τον και έξω από αυτόν τον υπολογιστή.",
-                ));
-            }
+            password = password_part(ui, l, f, password_set, self.saving);
         });
         if f.s.nas.is_some() {
             card(ui, |ui| {
@@ -857,14 +892,14 @@ impl App {
                 ),
             );
         });
-        if ui
-            .add(egui::Button::new(RichText::new(l.t("Save", "Αποθήκευση")).strong()).min_size([140.0, 34.0].into()))
-            .clicked()
-        {
-            if f.repo_password != f.repo_password2 {
-                let t = l.t("The two encryption passwords are different.", "Οι δύο κωδικοί κρυπτογράφησης διαφέρουν.");
-                self.notice = Some((BAD, t.into()));
+        let save = egui::Button::new(RichText::new(l.t("Save", "Αποθήκευση")).strong()).min_size([140.0, 34.0].into());
+        // A password that is being changed has its own button
+        if ui.add_enabled(!self.saving && !f.changing, save).clicked() {
+            if let Some(problem) = password_problem(l, f) {
+                self.notice = Some((BAD, problem.into()));
             } else {
+                self.saving = true;
+                self.notice = None;
                 let some = |t: &str| (!t.is_empty()).then(|| t.to_string());
                 self.client.send(Request::Configure {
                     settings: f.settings(),
@@ -872,6 +907,37 @@ impl App {
                     repository_password: some(&f.repo_password),
                 });
             }
+        }
+        match password {
+            Some(PasswordAction::Generate) => match client::random_password() {
+                Ok(p) => {
+                    f.repo_password2 = p.clone();
+                    f.repo_password = p;
+                    (f.generated, f.kept) = (true, false);
+                    self.notice = None;
+                }
+                Err(e) => self.notice = Some((BAD, e)),
+            },
+            Some(PasswordAction::ToFile) => {
+                let title = l.t("Save the encryption password", "Αποθήκευση του κωδικού κρυπτογράφησης");
+                let head = l.t(
+                    "rustbackup encryption password. Without it the backups cannot be opened.",
+                    "Κωδικός κρυπτογράφησης του rustbackup. Χωρίς αυτόν τα backup δεν ανοίγουν.",
+                );
+                let (pc, day) = (rustbackup_core::restore_kit::computer_name(), Local::now().format("%Y-%m-%d"));
+                // The mark at the start makes every Windows editor read Greek letters
+                let text = format!("\u{feff}{head}\r\n\r\nPC: {pc}\r\n{day}\r\n\r\n{}\r\n", f.repo_password);
+                self.client.save_password(title, text);
+            }
+            Some(PasswordAction::Change) => match password_problem(l, f) {
+                Some(problem) => self.notice = Some((BAD, problem.into())),
+                None => {
+                    self.saving = true;
+                    self.notice = None;
+                    self.client.send(Request::ChangePassword { new: f.repo_password.clone() });
+                }
+            },
+            None => {}
         }
         if let Some(a) = action {
             self.route_busy = true;
@@ -962,6 +1028,140 @@ impl eframe::App for App {
 
 // ---------- pieces ----------
 
+fn declined(l: Lang) -> &'static str {
+    l.t("Nothing changed: Windows did not get your permission.", "Δεν άλλαξε τίποτα: δεν δόθηκε άδεια στα Windows.")
+}
+
+#[derive(Clone, Copy)]
+enum PasswordAction {
+    Generate,
+    ToFile,
+    Change,
+}
+
+/// Why the encryption password cannot be used as it is typed.
+fn password_problem(l: Lang, f: &Form) -> Option<&'static str> {
+    if f.repo_password != f.repo_password2 {
+        Some(l.t("The two encryption passwords are different.", "Οι δύο κωδικοί κρυπτογράφησης διαφέρουν."))
+    } else if !f.repo_password.is_empty() && !f.kept {
+        Some(l.t(
+            "Keep the encryption password outside this PC first, and tick the box below it.",
+            "Φύλαξε πρώτα τον κωδικό κρυπτογράφησης έξω από αυτό το PC και τσέκαρε το κουτί κάτω από αυτόν.",
+        ))
+    } else {
+        None
+    }
+}
+
+/// The encryption password: locked once it is set, because a wrong one would stop the backups.
+fn password_part(ui: &mut egui::Ui, l: Lang, f: &mut Form, set: bool, saving: bool) -> Option<PasswordAction> {
+    let name = l.t("Encryption password", "Κωδικός κρυπτογράφησης");
+    let moved = f.settings().repository_url() != f.place;
+    if set && !moved && !f.changing {
+        // Also what was typed for another folder, before the user went back to this one
+        f.forget_password();
+        ui.horizontal(|ui| {
+            label(ui, name);
+            ui.colored_label(GOOD, l.t("Set and locked", "Ορισμένος και κλειδωμένος"));
+            if ui.button(l.t("Change password...", "Αλλαγή κωδικού...")).clicked() {
+                f.changing = true;
+            }
+        });
+        return None;
+    }
+    let mut action = None;
+    if f.changing {
+        ui.separator();
+        ui.colored_label(
+            WARN,
+            l.t(
+                "Your existing backups stay, and from now on they open only with the new password.",
+                "Τα backup που έχεις μένουν, και από εδώ και πέρα ανοίγουν μόνο με τον νέο κωδικό.",
+            ),
+        );
+    }
+    let title = if f.changing {
+        l.t("New encryption password", "Νέος κωδικός κρυπτογράφησης")
+    } else {
+        name
+    };
+    if f.generated {
+        ui.horizontal(|ui| {
+            label(ui, title);
+            ui.label(RichText::new(&f.repo_password).monospace().size(16.0).strong());
+        });
+    } else {
+        let hint = if set && !f.changing {
+            l.t("empty = the same as now", "κενό = ο ίδιος με τώρα")
+        } else {
+            ""
+        };
+        field(ui, title, &mut f.repo_password, hint, true);
+        if !f.repo_password.is_empty() {
+            field(ui, l.t("The same again", "Ξανά ο ίδιος"), &mut f.repo_password2, "", true);
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        let create = if f.generated {
+            l.t("Another one", "Φτιάξε άλλον")
+        } else {
+            l.t("Create a random one", "Φτιάξε τυχαίο κωδικό")
+        };
+        if ui.button(create).clicked() {
+            action = Some(PasswordAction::Generate);
+        }
+        if f.generated {
+            if ui.button(l.t("Copy", "Αντιγραφή")).clicked() {
+                ui.ctx().copy_text(f.repo_password.clone());
+            }
+            if ui.button(l.t("Save to a file...", "Αποθήκευση σε αρχείο...")).clicked() {
+                action = Some(PasswordAction::ToFile);
+            }
+            if ui.button(l.t("Type my own", "Θα γράψω δικό μου")).clicked() {
+                let changing = f.changing;
+                f.forget_password();
+                f.changing = changing;
+            }
+        }
+    });
+    if !f.repo_password.is_empty() {
+        ui.colored_label(WARN, l.t(
+            "If this password is lost, the backups can never be opened. Keep it on paper, on a USB stick or on your phone.",
+            "Αν χαθεί αυτός ο κωδικός, τα backup δεν ανοίγουν ποτέ. Φύλαξέ τον σε χαρτί, σε USB ή στο κινητό σου.",
+        ));
+        if set && moved {
+            ui.colored_label(
+                WARN,
+                l.t(
+                    "Backups in the previous folder still need the previous password.",
+                    "Τα backup στον προηγούμενο φάκελο θέλουν ακόμα τον προηγούμενο κωδικό.",
+                ),
+            );
+        }
+        ui.checkbox(
+            &mut f.kept,
+            l.t("I have kept this password outside this PC", "Έχω φυλάξει αυτόν τον κωδικό έξω από αυτό το PC"),
+        );
+    }
+    if f.changing {
+        ui.horizontal(|ui| {
+            let ready = f.kept && !f.repo_password.is_empty() && !saving;
+            let change = egui::Button::new(l.t("Change the password", "Άλλαξε τον κωδικό"));
+            if ui.add_enabled(ready, change).clicked() {
+                action = Some(PasswordAction::Change);
+            }
+            if ui.add_enabled(!saving, egui::Button::new(l.t("Cancel", "Άκυρο"))).clicked() {
+                f.forget_password();
+            }
+            if saving {
+                ui.spinner();
+            }
+        });
+        ui.separator();
+    }
+    action
+}
+
 fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new().fill(Color32::from_rgb(33, 38, 46)).corner_radius(8.0).inner_margin(14.0).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
@@ -969,12 +1169,16 @@ fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
+fn label(ui: &mut egui::Ui, name: &str) {
+    ui.allocate_ui_with_layout([230.0, 24.0].into(), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_width(230.0);
+        ui.label(name);
+    });
+}
+
 fn field(ui: &mut egui::Ui, name: &str, value: &mut String, hint: &str, secret: bool) {
     ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout([230.0, 24.0].into(), Layout::left_to_right(Align::Center), |ui| {
-            ui.set_min_width(230.0);
-            ui.label(name);
-        });
+        label(ui, name);
         ui.add(TextEdit::singleline(value).hint_text(hint).password(secret).desired_width(340.0));
     });
 }

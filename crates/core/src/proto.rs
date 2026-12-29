@@ -95,6 +95,8 @@ pub struct Status {
     pub storage_total: Option<u64>,
     pub on_ac_power: Option<bool>,
     pub keep_display_on: bool,
+    /// An encryption password is stored, so another one must not replace it by accident.
+    pub password_set: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -146,11 +148,15 @@ pub enum Request {
     },
     Pause,
     Resume,
-    /// `None` keeps the stored password.
+    /// `None` keeps the stored password. A new one is refused when it does not open the backups.
     Configure {
         settings: Settings,
         nas_password: Option<String>,
         repository_password: Option<String>,
+    },
+    /// Gives the existing backups a new encryption password.
+    ChangePassword {
+        new: String,
     },
     Restore {
         snapshot: String,
@@ -170,7 +176,12 @@ impl Request {
     pub fn needs_admin(&self) -> bool {
         matches!(
             self,
-            Self::Configure { .. } | Self::Restore { .. } | Self::Log { .. } | Self::SetRoute { .. } | Self::TestRoute
+            Self::Configure { .. }
+                | Self::ChangePassword { .. }
+                | Self::Restore { .. }
+                | Self::Log { .. }
+                | Self::SetRoute { .. }
+                | Self::TestRoute
         )
     }
 }

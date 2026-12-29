@@ -92,6 +92,13 @@ afterwards. Wi-Fi is not tested either.
   access list is what keeps other accounts out.
 - Passwords reach restic through its environment, never through its command line, and the
   service never sends them back to a client.
+- A stored encryption password is replaced only by one that opens the repository. A real change
+  adds the new key, tries it, stores the new password and removes the old key last, so one of
+  the two always works. It waits for running jobs. Meanwhile the new password is in a file in
+  the private folder, because restic reads a new password only from there or from a console.
+- When the panel has no administrator rights, it writes a change of the settings to a file in the
+  temporary folder of the user and starts an elevated copy of itself with it. The command line
+  would show the passwords to other programs. The file is deleted at once.
 - The pipe refuses remote clients. Signed-in users can see the status and start or pause
   backups. Changing settings, restoring and reading logs need an elevated client.
 - Clients check that the pipe belongs to the installed service before they send anything.

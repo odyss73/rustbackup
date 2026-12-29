@@ -86,14 +86,28 @@ pub fn show_error(text: &str) {
 /// Lets the user choose a JSON file. Blocks, so call it from a background thread.
 #[cfg(windows)]
 pub fn choose_json(title: &str, owner: isize) -> Option<std::path::PathBuf> {
+    file_window(title, "JSON\0*.json\0\0", "", false, owner)
+}
+
+/// Lets the user choose where a new text file goes. Blocks like `choose_json`.
+#[cfg(windows)]
+pub fn choose_new_text(title: &str, name: &str, owner: isize) -> Option<std::path::PathBuf> {
+    file_window(title, "TXT\0*.txt\0\0", name, true, owner)
+}
+
+#[cfg(windows)]
+fn file_window(title: &str, filter: &str, name: &str, save: bool, owner: isize) -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::UI::Controls::Dialogs::{
-        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OPENFILENAMEW,
+        GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     start_com();
-    let filter: Vec<u16> = "JSON\0*.json\0\0".encode_utf16().collect();
+    let filter: Vec<u16> = filter.encode_utf16().collect();
     let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
-    let mut file = vec![0u16; 4096];
+    let extension: Vec<u16> = "txt\0".encode_utf16().collect();
+    let mut file: Vec<u16> = name.encode_utf16().collect();
+    file.resize(4096, 0);
     // SAFETY: all buffers outlive the call and the size matches the buffer
     let ok = unsafe {
         let mut o: OPENFILENAMEW = std::mem::zeroed();
@@ -103,8 +117,15 @@ pub fn choose_json(title: &str, owner: isize) -> Option<std::path::PathBuf> {
         o.lpstrTitle = title.as_ptr();
         o.lpstrFile = file.as_mut_ptr();
         o.nMaxFile = file.len() as u32;
-        o.Flags = OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
-        GetOpenFileNameW(&mut o) != 0
+        o.Flags = OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+        if save {
+            o.lpstrDefExt = extension.as_ptr();
+            o.Flags |= OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT;
+            GetSaveFileNameW(&mut o) != 0
+        } else {
+            o.Flags |= OFN_FILEMUSTEXIST;
+            GetOpenFileNameW(&mut o) != 0
+        }
     };
     let end = file.iter().position(|c| *c == 0)?;
     ok.then(|| std::ffi::OsString::from_wide(&file[..end]).into())
@@ -141,6 +162,10 @@ pub fn restart_as_admin(_: &str) -> bool {
 }
 #[cfg(not(windows))]
 pub fn choose_json(_: &str, _: isize) -> Option<std::path::PathBuf> {
+    None
+}
+#[cfg(not(windows))]
+pub fn choose_new_text(_: &str, _: &str, _: isize) -> Option<std::path::PathBuf> {
     None
 }
 #[cfg(not(windows))]

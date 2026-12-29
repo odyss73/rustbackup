@@ -174,6 +174,21 @@ impl Restic {
         Ok((o.status.code().unwrap_or(-1), o.stdout, String::from_utf8_lossy(&o.stderr).trim().to_string()))
     }
 
+    /// The id of the key that belongs to the password.
+    pub fn current_key(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Key {
+            current: bool,
+            id: String,
+        }
+        let (code, out, err) = self.output(&["key", "list", "--json", "--no-lock"])?;
+        if code != 0 {
+            bail!("{}", explain(code, &err));
+        }
+        let keys: Vec<Key> = serde_json::from_slice(&out)?;
+        Ok(keys.into_iter().find(|k| k.current).context("The repository names no key in use.")?.id)
+    }
+
     pub fn snapshots(&self) -> Result<Vec<Snapshot>> {
         let (code, out, err) = self.output(&["snapshots", "--json", "--no-lock"])?;
         if code != 0 {

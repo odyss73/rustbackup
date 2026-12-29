@@ -49,6 +49,9 @@ The installer is not signed, so Windows may say that it protected your PC. Choos
 The green **Code** button on GitHub downloads the source code, which cannot be installed.
 
 **Keep the encryption password outside the PC as well. Without it nobody can open the backups.**
+The settings can create a random one for you and save it to a file, for example on a USB stick.
+Once a password is set it is locked. **Change password** gives the backups you already have a new
+one, and rustbackup refuses a password that does not open them.
 
 ## Limits
 

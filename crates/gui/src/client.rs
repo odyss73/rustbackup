@@ -3,6 +3,7 @@
 use rustbackup_core::ipc;
 use rustbackup_core::proto::*;
 use rustbackup_core::route::Route;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
@@ -11,6 +12,11 @@ pub enum Event {
     Reply(Response),
     Failed(String),
     Route(RouteEvent),
+    /// The user declined the question from Windows.
+    Declined,
+    /// The elevated copy has shown why.
+    Refused,
+    PasswordSaved(Result<PathBuf, String>),
 }
 
 /// How an action on the route to the NAS ended.
@@ -120,6 +126,78 @@ pub fn elevated_route(arg: &str) -> u32 {
     }
 }
 
+/// The elevated copy: sends one request that needs administrator rights. The request comes
+/// in a file, because other programs can read the command line and it holds passwords.
+pub fn elevated_request(file: &str) -> u32 {
+    let read = || -> Result<Request, String> {
+        let text = std::fs::read(file).map_err(|e| e.to_string())?;
+        let r = serde_json::from_slice(&text).map_err(|_| "Unknown request".to_string())?;
+        let _ = std::fs::remove_file(file);
+        Ok(r)
+    };
+    let error = match read().map(|r| ipc::call(&r)) {
+        Ok(Ok(Response::Ok)) => return DONE,
+        Ok(Ok(Response::Error(e))) | Err(e) => e,
+        Ok(Ok(_)) => "Administrator rights are needed.".into(),
+        Ok(Err(e)) => format!("{e:#}"),
+    };
+    crate::os::show_error(&error);
+    REFUSED
+}
+
+/// Only changes: their answer is nothing more than yes or no.
+fn can_elevate(r: &Request) -> bool {
+    matches!(r, Request::Configure { .. } | Request::ChangePassword { .. })
+}
+
+/// Hands a request to an elevated copy, so that nothing that was typed is lost.
+fn elevate(r: &Request, owner: isize) -> Result<Event, String> {
+    use std::io::Write;
+    let text = serde_json::to_vec(r).map_err(|e| e.to_string())?;
+    // The temporary folder of the user is closed to other users
+    let file = std::env::temp_dir().join(format!("rustbackup-{}.json", random_password()?));
+    let mut o = std::fs::OpenOptions::new();
+    let written = o.write(true).create_new(true).open(&file).and_then(|mut f| f.write_all(&text));
+    let end = match written {
+        Ok(()) => Ok(match crate::os::run_as_admin(&format!("--request \"{}\"", file.display()), owner) {
+            None => Event::Declined,
+            Some(DONE) => Event::Reply(Response::Ok),
+            Some(_) => Event::Refused,
+        }),
+        Err(e) => Err(e.to_string()),
+    };
+    let _ = std::fs::remove_file(&file);
+    end
+}
+
+/// Without characters that look alike on paper.
+const LETTERS: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+
+/// About 124 bits from the random source of the system, in groups that are easy to copy by hand.
+pub fn random_password() -> Result<String, String> {
+    let mut p = String::new();
+    let mut n = 0;
+    while n < 25 {
+        let mut b = [0u8; 32];
+        getrandom::fill(&mut b).map_err(|e| e.to_string())?;
+        // Values past the end are thrown away, so that every letter is equally likely
+        for c in b.iter().filter_map(|b| LETTERS.get(usize::from(b & 31))).take(25 - n) {
+            if n > 0 && n % 5 == 0 {
+                p.push('-');
+            }
+            p.push(char::from(*c));
+            n += 1;
+        }
+    }
+    Ok(p)
+}
+
+/// Whether the file would be lost together with this Windows.
+pub fn on_system_drive(file: &Path) -> bool {
+    let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    file.to_string_lossy().to_lowercase().starts_with(&system.to_lowercase())
+}
+
 fn route_action(action: RouteAction, title: &str, owner: isize) -> RouteEvent {
     let job = match action {
         RouteAction::Import => {
@@ -188,13 +266,27 @@ impl Client {
         });
     }
 
+    pub fn save_password(&self, title: &'static str, text: String) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let owner = crate::os::window();
+        std::thread::spawn(move || {
+            let name = format!("rustbackup-{}.txt", rustbackup_core::restore_kit::computer_name());
+            let Some(file) = crate::os::choose_new_text(title, &name, owner) else { return };
+            let saved = std::fs::write(&file, text).map(|()| file).map_err(|e| e.to_string());
+            let _ = tx.send(Event::PasswordSaved(saved));
+            ctx.request_repaint();
+        });
+    }
+
     pub fn send(&self, r: Request) {
         let (tx, ctx, demo) = (self.tx.clone(), self.ctx.clone(), self.demo);
+        let owner = crate::os::window();
         std::thread::spawn(move || {
             let e = if demo {
                 Event::Reply(crate::demo::reply(&r))
             } else {
                 match ipc::call(&r) {
+                    Ok(Response::NeedsAdmin) if can_elevate(&r) => elevate(&r, owner).unwrap_or_else(Event::Failed),
                     Ok(r) => Event::Reply(r),
                     Err(e) => Event::Failed(format!("{e:#}")),
                 }
@@ -208,6 +300,18 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_passwords_are_long_and_different() {
+        let all: std::collections::HashSet<_> = (0..500).map(|_| random_password().unwrap()).collect();
+        assert_eq!(all.len(), 500);
+        for p in &all {
+            assert_eq!(p.len(), 29, "{p}");
+            assert!(p.split('-').all(|g| g.len() == 5 && g.bytes().all(|b| LETTERS.contains(&b))), "{p}");
+        }
+        let used: std::collections::HashSet<_> = all.iter().flat_map(|p| p.bytes()).collect();
+        assert_eq!(used.len(), LETTERS.len() + 1);
+    }
 
     #[test]
     fn a_job_survives_the_way_to_the_elevated_copy() {

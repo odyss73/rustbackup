@@ -74,6 +74,20 @@ impl Rig {
             sleep(Duration::from_millis(50));
         }
     }
+    fn plain_restic(&self, password: &str, args: &[&str]) -> bool {
+        let mut c = Command::new(&self.restic);
+        c.args(args).env("RESTIC_REPOSITORY", self.repo()).env("RESTIC_PASSWORD", password);
+        c.output().unwrap().status.success()
+    }
+    fn opens(&self, password: &str) -> bool {
+        self.plain_restic(password, &["cat", "config"])
+    }
+    /// Replaces PASSWORD without the engine.
+    fn restic_key(&self, new: &str) {
+        let file = self.dir.path().join("key.txt");
+        fs::write(&file, new).unwrap();
+        assert!(self.plain_restic(PASSWORD, &["key", "passwd", "--new-password-file", &file.to_string_lossy()]));
+    }
     fn snapshots(&self) -> Vec<Snapshot> {
         match self.engine.handle(Request::Snapshots) {
             Response::Snapshots(s) => s,
@@ -238,15 +252,82 @@ fn a_wrong_password_or_a_lost_repository_never_starts_over() {
     rig.configure(Some(PASSWORD));
     rig.wait("first run", |s| s.history.maintenance_ok.is_some() && s.job.is_none());
 
-    rig.configure(Some("a different password"));
+    // Another password does not replace the one that opens the backups
+    let e = rig.engine.configure(rig.settings(), None, Some("a different password".into())).unwrap_err();
+    assert!(e.to_string().contains("does not open them"), "{e}");
+    rig.configure(Some(PASSWORD));
+    assert_eq!(rig.snapshots().len(), 1);
+
+    // The password was changed by another program
+    rig.restic_key("key-of-somebody-else");
     rig.ok(Request::BackupNow { kind: JobKind::Files });
     let s = rig.wait("error", |s| s.history.last_error.is_some());
     assert!(s.history.last_error.unwrap().contains("password is wrong"));
+    // The right one is accepted, and the job that failed runs again by itself
+    let first = s.history.files_ok;
+    rig.configure(Some("key-of-somebody-else"));
+    rig.wait("the backup", |s| s.history.files_ok > first && s.job.is_none());
 
-    // The job that failed runs again by itself once the settings are corrected
     fs::rename(rig.repo(), rig.dir.path().join("moved")).unwrap();
-    rig.configure(Some(PASSWORD));
+    rig.ok(Request::BackupNow { kind: JobKind::Files });
     let s = rig.wait("error", |s| s.history.last_error.is_some());
     assert!(s.history.last_error.unwrap().contains("missing"));
+    for password in [PASSWORD, "one more password"] {
+        assert!(rig.engine.configure(rig.settings(), None, Some(password.into())).is_err());
+        assert!(matches!(rig.engine.handle(Request::ChangePassword { new: password.into() }), Response::Error(_)));
+    }
     assert!(!rig.repo().exists());
+}
+
+#[test]
+fn the_password_changes_and_old_backups_stay() {
+    let Some(mut rig) = Rig::new() else { return };
+    fs::write(rig.src().join("a"), "1").unwrap();
+    let change = |rig: &Rig, new: &str| rig.engine.handle(Request::ChangePassword { new: new.into() });
+    assert!(!rig.engine.status().password_set);
+    rig.configure(Some(PASSWORD));
+    assert!(rig.engine.status().password_set);
+    let first = rig.wait("first run", |s| s.history.maintenance_ok.is_some() && s.job.is_none());
+
+    for bad in ["short", " starts with a space", PASSWORD] {
+        assert!(matches!(change(&rig, bad), Response::Error(_)), "{bad}");
+    }
+    let new = "\u{3bd}\u{3ad}\u{3bf}\u{3c2} \u{3ba}\u{3c9}\u{3b4}\u{3b9}\u{3ba}\u{3cc}\u{3c2} 2 \"x\" %";
+    rig.ok(Request::ChangePassword { new: new.into() });
+    assert_eq!((rig.opens(PASSWORD), rig.opens(new)), (false, true));
+    assert!(!rig.dir.path().join("data/new-password.txt").exists());
+    // Also after a restart, and with the same history
+    rig.restart();
+    rig.ok(Request::BackupNow { kind: JobKind::Files });
+    let s = rig.wait("second backup", |s| s.history.files_ok > first.history.files_ok && s.job.is_none());
+    assert_eq!(s.history.last_error, None);
+    assert_eq!(rig.snapshots().len(), 2);
+
+    // Not while a job is using the repository
+    for i in 0..30u64 {
+        noise(&rig.src().join(format!("f{i}")), 16 << 20, 0x9E37_79B9 + i);
+    }
+    rig.ok(Request::BackupNow { kind: JobKind::Files });
+    rig.wait("the job", |s| s.job.is_some());
+    rig.ok(Request::Pause);
+    assert!(matches!(change(&rig, PASSWORD), Response::Error(e) if e.contains("running or paused")));
+    rig.ok(Request::Resume);
+}
+
+#[test]
+fn a_new_pc_needs_the_password_of_backups_that_exist() {
+    let Some(rig) = Rig::new() else { return };
+    rig.ok(Request::Pause);
+    assert!(rig.plain_restic(PASSWORD, &["init", "--quiet"]));
+    let e = rig.engine.configure(rig.settings(), None, Some("a random new password".into())).unwrap_err();
+    assert!(e.to_string().contains("does not open them"), "{e}");
+    assert!(matches!(rig.engine.handle(Request::Settings), Response::Settings(None)));
+    rig.configure(Some(PASSWORD));
+
+    // Nothing is stored in this place yet, so the password can still change freely
+    let empty = Settings { repository: rig.dir.path().join("new").to_string_lossy().into(), ..rig.settings() };
+    rig.engine.configure(empty, None, None).unwrap();
+    rig.ok(Request::ChangePassword { new: "a random new password".into() });
+    let e = rig.engine.configure(rig.settings(), None, None).unwrap_err();
+    assert!(e.to_string().contains("does not open them"), "{e}");
 }

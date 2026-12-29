@@ -42,6 +42,7 @@ pub fn status() -> Status {
         storage_total: Some(16_162_000_000_000),
         on_ac_power: Some(true),
         keep_display_on: false,
+        password_set: true,
     }
 }
 
