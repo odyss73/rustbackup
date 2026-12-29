@@ -427,7 +427,12 @@ impl App {
         });
         if let Some(j) = &s.job {
             let p = &j.progress;
+            // restic first fetches the file list of the last backup, which takes long on a slow connection
+            let comparing = j.kind == JobKind::Files && s.history.files_ok.is_some() && p.bytes_done == 0;
             let bar = match p.percent {
+                _ if comparing => egui::ProgressBar::new(0.0)
+                    .animate(true)
+                    .text(l.t("Comparing with the last backup", "Συγκρίνει με το προηγούμενο backup")),
                 Some(v) => egui::ProgressBar::new(v as f32 / 100.0).text(format!("{v:.1}%")),
                 None => egui::ProgressBar::new(0.0).animate(true),
             };
@@ -438,7 +443,11 @@ impl App {
                     ui.label(v);
                 };
                 if p.bytes_total > 0 {
-                    cell(l.t("Data", "Δεδομένα"), format!("{} / {}", size(p.bytes_done), size(p.bytes_total)));
+                    let name = match j.kind {
+                        JobKind::Files => l.t("Checked", "Ελέγχθηκαν"),
+                        _ => l.t("Data", "Δεδομένα"),
+                    };
+                    cell(name, format!("{} / {}", size(p.bytes_done), size(p.bytes_total)));
                     cell(l.t("Files", "Αρχεία"), format!("{} / {}", count(p.files_done), count(p.files_total)));
                     ui.end_row();
                 }
@@ -457,7 +466,8 @@ impl App {
                 cell(l.t("Errors", "Σφάλματα"), p.errors.to_string());
                 ui.end_row();
                 if let Some(r) = p.io_read {
-                    ui.weak(l.t("Read", "Ανάγνωση"));
+                    ui.weak(l.t("Read", "Ανάγνωση"))
+                        .on_hover_text(l.t("From the disk and from the NAS.", "Από τον δίσκο και από το NAS."));
                     ui.label(format!("{} ({}/s)", size(r), size(p.io_read_per_second as u64)));
                     if let Some(d) = p.disk_priority {
                         ui.weak(l.t("Disk priority", "Προτεραιότητα δίσκου"));
@@ -470,6 +480,17 @@ impl App {
                     ui.end_row();
                 }
             });
+            if comparing {
+                ui.weak(l.t(
+                    "It is not starting over. It fetches the list of files that are already stored, which can take long away from home.",
+                    "Δεν ξαναρχίζει από την αρχή. Φέρνει τη λίστα με όσα έχουν ήδη αποθηκευτεί, και εκτός σπιτιού αυτό μπορεί να αργήσει.",
+                ));
+            } else if j.kind == JobKind::Files {
+                ui.weak(l.t(
+                    "Only what is not stored yet is sent. The total grows while files are being counted.",
+                    "Στέλνει μόνο όσα δεν έχουν αποθηκευτεί. Το σύνολο μεγαλώνει όσο μετράει τα αρχεία.",
+                ));
+            }
             if j.kind == JobKind::Image && p.bytes_done == 0 {
                 ui.weak(l.t(
                     "Reading everything once before sending. 0 bytes is normal at this stage.",
