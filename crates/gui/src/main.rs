@@ -16,6 +16,12 @@ const WARN: Color32 = Color32::from_rgb(222, 165, 60);
 const BAD: Color32 = Color32::from_rgb(222, 92, 84);
 
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, job] = &args[..] {
+        if flag == "--route" {
+            std::process::exit(client::elevated_route(job) as i32);
+        }
+    }
     let demo = std::env::args().any(|a| a == "--demo");
     let title = if demo { "rustbackup (demo data)" } else { "rustbackup" };
     let mut viewport =
@@ -190,9 +196,12 @@ impl App {
                     let l = self.lang;
                     self.notice = match e {
                         RouteEvent::Nothing => None,
-                        RouteEvent::NeedsAdmin => {
-                            self.needs_admin = true;
-                            None
+                        RouteEvent::Declined => {
+                            let t = l.t(
+                                "Nothing changed: Windows did not get your permission.",
+                                "Δεν άλλαξε τίποτα: δεν δόθηκε άδεια στα Windows.",
+                            );
+                            Some((WARN, t.into()))
                         }
                         RouteEvent::Works => {
                             let t = l.t(
@@ -202,9 +211,15 @@ impl App {
                             Some((GOOD, t.into()))
                         }
                         RouteEvent::Removed => Some((GOOD, l.t("Removed.", "Αφαιρέθηκε.").into())),
+                        RouteEvent::Refused(e) if e.is_empty() => {
+                            Some((BAD, l.t("Nothing changed.", "Δεν άλλαξε τίποτα.").into()))
+                        }
                         RouteEvent::Refused(e) => Some((BAD, e)),
                         RouteEvent::TestFailed(e) => {
-                            let t = l.t("It is loaded, but the test failed:", "Φορτώθηκε, αλλά ο έλεγχος απέτυχε:");
+                            let t = l.t(
+                                "The route is loaded, but the test failed.",
+                                "Η διαδρομή είναι φορτωμένη, αλλά ο έλεγχος απέτυχε.",
+                            );
                             Some((BAD, format!("{t} {e}")))
                         }
                     };

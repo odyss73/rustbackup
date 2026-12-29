@@ -25,13 +25,72 @@ pub fn restart_as_admin(args: &str) -> bool {
     }
 }
 
+/// The window of the calling thread, or 0.
+#[cfg(windows)]
+pub fn window() -> isize {
+    // SAFETY: takes nothing
+    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() as isize }
+}
+
+/// The shell needs COM on the thread that calls it.
+#[cfg(windows)]
+fn start_com() {
+    use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+    // SAFETY: the threads that call this end soon after, which also ends COM on them
+    unsafe { CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) };
+}
+
+/// Runs this program with administrator rights, waits for it and returns its exit code.
+/// `None` when it did not start, normally because the user declined.
+#[cfg(windows)]
+pub fn run_as_admin(args: &str, owner: isize) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    start_com();
+    let exe: Vec<u16> = std::env::current_exe().ok()?.as_os_str().encode_wide().chain([0]).collect();
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let args: Vec<u16> = args.encode_utf16().chain([0]).collect();
+    // SAFETY: all strings end with a zero and outlive the call. The handle is closed once
+    unsafe {
+        let mut i: SHELLEXECUTEINFOW = std::mem::zeroed();
+        i.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        i.fMask = SEE_MASK_NOCLOSEPROCESS;
+        i.hwnd = owner as _;
+        i.lpVerb = verb.as_ptr();
+        i.lpFile = exe.as_ptr();
+        i.lpParameters = args.as_ptr();
+        i.nShow = SW_SHOWNORMAL;
+        if ShellExecuteExW(&mut i) == 0 || i.hProcess.is_null() {
+            return None;
+        }
+        let mut code = u32::MAX;
+        WaitForSingleObject(i.hProcess, INFINITE);
+        GetExitCodeProcess(i.hProcess, &mut code);
+        CloseHandle(i.hProcess);
+        Some(code)
+    }
+}
+
+#[cfg(windows)]
+pub fn show_error(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_SETFOREGROUND};
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let title: Vec<u16> = "rustbackup\0".encode_utf16().collect();
+    // SAFETY: both strings end with a zero and outlive the call
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR | MB_SETFOREGROUND) };
+}
+
 /// Lets the user choose a JSON file. Blocks, so call it from a background thread.
 #[cfg(windows)]
-pub fn choose_json(title: &str) -> Option<std::path::PathBuf> {
+pub fn choose_json(title: &str, owner: isize) -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OPENFILENAMEW,
     };
+    start_com();
     let filter: Vec<u16> = "JSON\0*.json\0\0".encode_utf16().collect();
     let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
     let mut file = vec![0u16; 4096];
@@ -39,6 +98,7 @@ pub fn choose_json(title: &str) -> Option<std::path::PathBuf> {
     let ok = unsafe {
         let mut o: OPENFILENAMEW = std::mem::zeroed();
         o.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        o.hwndOwner = owner as _;
         o.lpstrFilter = filter.as_ptr();
         o.lpstrTitle = title.as_ptr();
         o.lpstrFile = file.as_mut_ptr();
@@ -80,6 +140,16 @@ pub fn restart_as_admin(_: &str) -> bool {
     false
 }
 #[cfg(not(windows))]
-pub fn choose_json(_: &str) -> Option<std::path::PathBuf> {
+pub fn choose_json(_: &str, _: isize) -> Option<std::path::PathBuf> {
     None
 }
+#[cfg(not(windows))]
+pub fn window() -> isize {
+    0
+}
+#[cfg(not(windows))]
+pub fn run_as_admin(_: &str, _: isize) -> Option<u32> {
+    None
+}
+#[cfg(not(windows))]
+pub fn show_error(_: &str) {}

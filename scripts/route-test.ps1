@@ -62,6 +62,21 @@ Wait-For 'second backup' { param($s) -not $s.job -and [datetime]$s.history.files
 Wait-For 'maintenance waits for the local network' { param($s) $s.phase -eq 'waiting_for_nas' -and -not $s.history.maintenance_ok } | Out-Null
 $n = @(((& $svc snapshots) -join "`n") | ConvertFrom-Json | ForEach-Object { $_ }).Count
 Assert ($n -eq 2) "both backups are in the same repository ($n)"
+
+# --- the same through the panel's own helper, which starts elevated from the settings page ---
+function Invoke-Panel([string]$Job) {
+    $p = Start-Process (Join-Path $app 'rustbackup.exe') -ArgumentList '--route', $Job -PassThru
+    $null = $p.Handle
+    if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "FAILED: panel --route $Job shows an error" }
+    $p.ExitCode
+}
+Assert ((Invoke-Panel 'remove') -eq 0) 'the panel removes the route'
+Wait-For 'no route' { param($s) -not $s.route } | Out-Null
+$json = $common + @{ name = 'Panel'; tailscale = $ip } | ConvertTo-Json -Compress
+$hex = -join ([Text.Encoding]::UTF8.GetBytes($json) | ForEach-Object { $_.ToString('x2') })
+Assert ((Invoke-Panel $hex) -eq 0) 'the panel loads and tests a route'
+Wait-For 'the route of the panel' { param($s) $s.route -eq 'Panel' } | Out-Null
+Assert ((Invoke-Panel 'test') -eq 0) 'the panel tests the route'
 Invoke-Svc @('route', 'remove')
 Remove-NetIPAddress -IPAddress $ip -Confirm:$false
 Write-Host 'Route test OK'

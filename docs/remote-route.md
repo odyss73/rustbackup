@@ -17,7 +17,7 @@ and passwords stay those of the settings, so the file contains no secrets.
 - The login is sent only if the connection really leaves from a Tailscale address of this PC.
 
 Turn on *Run unattended* in Tailscale on the PC, so that it stays connected when nobody is signed
-in. Then open **Settings** in the panel as administrator and choose **Import JSON** under *Away from
+in. Then open **Settings** in the panel and choose **Import JSON** under *Away from
 the NAS*. The same from PowerShell as administrator:
 
 ```

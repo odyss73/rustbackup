@@ -36,10 +36,18 @@ impl Route {
     pub fn read(file: &Path) -> Result<Self> {
         let name = || format!("Reading {}", file.display());
         let text = std::fs::read_to_string(file).with_context(name)?;
+        Self::parse(&text).with_context(name)
+    }
+
+    pub fn parse(json: &str) -> Result<Self> {
         // Windows PowerShell 5.1 starts UTF-8 files with a mark that is not JSON
-        let r: Self = serde_json::from_str(text.trim_start_matches('\u{feff}')).with_context(name)?;
+        let r: Self = serde_json::from_str(json.trim_start_matches('\u{feff}'))?;
         r.validate()?;
         Ok(r)
+    }
+
+    pub fn to_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(self)?)
     }
 
     pub fn validate(&self) -> Result<()> {
