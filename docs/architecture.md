@@ -31,6 +31,14 @@ run first removes leftover locks, runs `restic repair index`, and then backs up 
 Only the few packs that were being written at that moment (64 MB each) are sent again.
 `an_interrupted_backup_continues` in `crates/core/tests/e2e.rs` measures this.
 
+## Pause
+
+Pause freezes the processes of the job (`Group::suspend`), so it continues from the same point.
+restic treats this like a computer that slept and renews its lock. The job ends instead, and starts
+again later as described above, when the shadow copy is still being made, after 8 hours, or when the
+way to the NAS has changed at Resume. A job that ended early is listed in `history.json` as
+unfinished and runs again without waiting for its usual time.
+
 ## Route from other networks
 
 `route.rs` holds an optional second way to the same repository, loaded from a JSON file and described
