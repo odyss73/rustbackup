@@ -25,6 +25,6 @@ jobs:
           Get-NfsSharePermission RBNFS | Format-List | Out-Host
           Get-Service *nfs* | Out-Host
           dir C:\rb-protocol-test\nfs -Recurse | Out-Host
-          cmd /c "net use \\127.0.0.1\RBNFS 2>&1 & dir \\127.0.0.1\RBNFS 2>&1 & mount -o anon \\127.0.0.1\RBNFS X: 2>&1 & mount & echo hi > X:\t.txt & dir X:\ & umount X:"
+          cmd /c "net use \\127.0.0.1\RBNFS 2>&1 & dir \\127.0.0.1\RBNFS 2>&1 & C:\Windows\System32\mount.exe -o anon \\127.0.0.1\RBNFS X: 2>&1 & mount & echo hi > X:\t.txt & dir X:\ & umount X:"
           Get-Content "$env:ProgramData\rustbackup\logs\*.log" -Tail 30
           exit $code
