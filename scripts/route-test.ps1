@@ -26,16 +26,13 @@ function Save-Route($Route, [string]$File) {
     $Route | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $File -Encoding UTF8
 }
 
-# --- a NAS with a repository, and a Tailscale address ---
+# --- a NAS and a Tailscale address ---
 New-Item -ItemType Directory -Path "$root\share", "$root\src" -Force | Out-Null
 Set-Content -LiteralPath "$root\src\a.txt" -Value 'one' -Encoding ASCII
 $password = 'Nas-Test-4712!'
 New-LocalUser rbroute -Password (ConvertTo-SecureString $password -AsPlainText -Force) | Out-Null
 icacls "$root\share" /grant 'rbroute:(OI)(CI)F' | Out-Null
 New-SmbShare -Name RBROUTE -Path "$root\share" -FullAccess rbroute | Out-Null
-$env:RESTIC_PASSWORD = 'route-test-password'
-& $restic init --quiet -r "$root\share\restic"
-if ($LASTEXITCODE -ne 0) { throw 'restic init failed' }
 # On the loopback interface: a fixed address on the real one would end its DHCP lease
 New-NetIPAddress -InterfaceAlias 'Loopback Pseudo-Interface 1' -IPAddress $ip -PrefixLength 32 -PolicyStore ActiveStore | Out-Null
 Start-Sleep -Seconds 5
@@ -49,6 +46,10 @@ $ErrorActionPreference = 'Stop'
 Assert $refused 'settings with a NAS that does not answer are refused'
 Invoke-Svc @('configure', '--repository', 'restic', '--source', "$root\src", '--nas', '127.0.0.1', 'RBROUTE', 'rbroute')
 Wait-For 'waits for the user' { param($s) $s.phase -eq 'ready' -and $s.nas_online } | Out-Null
+# Away from the NAS no repository is created, so make it now
+$env:RESTIC_PASSWORD = 'route-test-password'
+& $restic init --quiet -r "$root\share\restic"
+if ($LASTEXITCODE -ne 0) { throw 'restic init failed' }
 # The computer leaves the network of the NAS
 Stop-Service rustbackup
 $config = "$env:ProgramData\rustbackup\config.json"
@@ -114,6 +115,8 @@ Write-Host "id: $((Get-Content $note -Raw | ConvertFrom-Json).id)"
 
 # --- the encryption password is safe from accidents, and the panel's own helper changes it ---
 function Test-Password([string]$Password) {
+    # Windows PowerShell stops at any line on stderr otherwise
+    $ErrorActionPreference = 'Continue'
     $env:RESTIC_PASSWORD = $Password
     & $restic cat config --no-lock --quiet -r "$root\share\$pc" 2>$null | Out-Null
     $LASTEXITCODE -eq 0
