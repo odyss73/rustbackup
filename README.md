@@ -54,7 +54,7 @@ The green **Code** button on GitHub downloads the source code, which cannot be i
 
 - One PC per folder. On a NAS, every PC makes its own one, named after the PC, so all of them can
   use the same share and user. After an interruption, rustbackup removes the locks it finds there.
-- The automatic tests cover file backups on Windows. NAS logins and system images are tested by hand only.
+- The automatic tests on Windows use a small share and a small system image, not a full PC.
 - The restore USB starts 64-bit Intel and AMD PCs with UEFI. It restores drive C. Other drives
   are restored from the panel afterwards.
 - BitLocker is off on a restored disk until you turn it on again.
