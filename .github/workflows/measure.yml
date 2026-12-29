@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        defender: [false, true]
+        defender: [true]
     steps:
       - uses: actions/checkout@v4
       - name: Tools

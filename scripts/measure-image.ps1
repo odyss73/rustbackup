@@ -32,14 +32,16 @@ function Once([string]$What, [string]$Compress) {
 Write-Host "RESULT warm-up: $(Run "$wim capture $src $temp System --snapshot --compress=fast --quiet") s"
 Remove-Item $temp
 foreach ($round in 1, 2) {
-    New-Repo a; Today "empty repository, round $round"
-    New-Repo b; Once "empty repository, round $round" 'fast'
-    if ($round -eq 2) {
-        $env:RESTIC_REPOSITORY = "$work\a"; Today 'second time'
-        $env:RESTIC_REPOSITORY = "$work\b"; Once 'second time' 'fast'
+    foreach ($excluded in $true, $false) {
+        # Only files that this program opens are left out of the scan, on this CI machine only
+        if ($excluded) { Add-MpPreference -ExclusionProcess $wim } else { Remove-MpPreference -ExclusionProcess $wim }
+        Start-Sleep 10
+        Write-Host "RESULT excluded: $(@((Get-MpPreference).ExclusionProcess) -join ','), real time: $((Get-MpComputerStatus).RealTimeProtectionEnabled)"
+        New-Repo a; Today "empty repository, round $round, excluded $excluded"
+        Remove-Item "$work\a" -Recurse -Force
     }
-    Remove-Item "$work\a", "$work\b" -Recurse -Force
 }
+exit 0
 
 # The stream has to be restored like today's: dump | apply on a smaller tree
 $src = 'C:\Windows\System32\WindowsPowerShell'
