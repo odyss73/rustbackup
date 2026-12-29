@@ -28,17 +28,22 @@ function Once([string]$What, [string]$Compress) {
     Write-Host "RESULT once ($Compress), ${What}: $($a + $b) s = capture $a s + send $b s, temporary file $size GB, free before $before GB"
     Remove-Item $temp
 }
-New-Repo a; Today 'empty repository'
-New-Repo b; Once 'empty repository' 'none'
-$env:RESTIC_REPOSITORY = "$work\a"; Today 'second time'
-$env:RESTIC_REPOSITORY = "$work\b"; Once 'second time' 'none'
-Remove-Item "$work\a", "$work\b" -Recurse -Force
-New-Repo c; Once 'empty repository' 'fast'
-Remove-Item "$work\c" -Recurse -Force
+# The disk of a new runner is slow the first time it is read, which has nothing to do with the program
+Write-Host "RESULT warm-up: $(Run "$wim capture $src $temp System --snapshot --compress=fast --quiet") s"
+Remove-Item $temp
+foreach ($round in 1, 2) {
+    New-Repo a; Today "empty repository, round $round"
+    New-Repo b; Once "empty repository, round $round" 'fast'
+    if ($round -eq 2) {
+        $env:RESTIC_REPOSITORY = "$work\a"; Today 'second time'
+        $env:RESTIC_REPOSITORY = "$work\b"; Once 'second time' 'fast'
+    }
+    Remove-Item "$work\a", "$work\b" -Recurse -Force
+}
 
 # The stream has to be restored like today's: dump | apply on a smaller tree
 $src = 'C:\Windows\System32\WindowsPowerShell'
-New-Repo d; Today 'small'; Once 'small' 'none'
+New-Repo d; Today 'small'; Once 'small' 'fast'
 $ids = @((& $restic snapshots --json | ConvertFrom-Json) | ForEach-Object { $_ } | ForEach-Object { $_.short_id })
 foreach ($i in 0, 1) {
     New-Item -ItemType Directory "$work\out$i" | Out-Null
