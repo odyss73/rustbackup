@@ -3,6 +3,7 @@
 mod client;
 mod demo;
 mod os;
+mod usb;
 
 use chrono::{DateTime, Local, TimeZone};
 use client::{Client, Event, RouteAction, RouteEvent};
@@ -210,6 +211,7 @@ struct App {
     route_busy: bool,
     /// Settings or a new password are on their way to the service.
     saving: bool,
+    usb: usb::Usb,
 }
 
 impl App {
@@ -234,11 +236,21 @@ impl App {
         let client = Client::new(ctx.clone(), demo);
         client.send(Request::Settings);
         client.send(Request::Drives);
+        // Set by a restart as administrator
+        let args: Vec<String> = std::env::args().collect();
+        let mut usb = usb::Usb::default();
+        let page = if usb.resume(&client, &args) {
+            Page::Usb
+        } else if args.iter().any(|a| a == "--settings") {
+            Page::Settings
+        } else {
+            Page::Overview
+        };
         Self {
             client,
+            usb,
             lang: Lang(greek),
-            // Set by a restart as administrator from the settings
-            page: if std::env::args().any(|a| a == "--settings") { Page::Settings } else { Page::Overview },
+            page,
             status: None,
             drives: vec![],
             snapshots: None,
@@ -263,7 +275,7 @@ impl App {
                 Event::Status(s) => {
                     let back = matches!(self.status, Some(Err(_))) && s.is_ok();
                     let running = s.as_ref().is_ok_and(|s| s.job.as_ref().is_some_and(|j| !j.progress.held));
-                    let want = s.as_ref().is_ok_and(|s| s.keep_display_on) && running;
+                    let want = s.as_ref().is_ok_and(|s| s.keep_display_on) && running || self.usb.running();
                     if want != self.awake {
                         self.awake = want;
                         os::keep_display_on(want);
@@ -279,6 +291,11 @@ impl App {
                     if back {
                         self.client.send(Request::Settings);
                         self.client.send(Request::Drives);
+                    }
+                }
+                Event::Usb(e) => {
+                    if let Some(e) = self.usb.event(e, self.lang) {
+                        self.notice = Some((BAD, e));
                     }
                 }
                 Event::Failed(e) => {
@@ -335,7 +352,7 @@ impl App {
                 }
                 Event::Reply(r) => match r {
                     Response::Settings(s) => {
-                        if s.is_none() {
+                        if s.is_none() && self.page != Page::Usb {
                             self.page = Page::Settings;
                         }
                         self.form.load(s.map(|s| *s).unwrap_or_default());
@@ -755,58 +772,8 @@ impl App {
 
     fn usb(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
-        ui.heading(l.t("Restore USB", "USB επαναφοράς"));
-        ui.label(l.t(
-            "One stick for all your PCs. It starts a PC whose Windows no longer works, lists the computers that \
-             back up to the same storage, and rebuilds the one you choose.",
-            "Ένα στικάκι για όλους τους υπολογιστές σου. Ξεκινά έναν υπολογιστή που δεν ανοίγει πια, δείχνει ποιοι \
-             υπολογιστές έχουν backup στον ίδιο χώρο, και ξαναστήνει αυτόν που θα διαλέξεις.",
-        ));
-        let mut run = None;
-        card(ui, |ui| {
-            ui.strong(l.t("1. On every PC", "1. Σε κάθε υπολογιστή"));
-            ui.label(l.t(
-                "Save its drivers next to the backups, so that the stick finds its network and disk.",
-                "Αποθήκευσε τους drivers του δίπλα στα backup, για να βρίσκει το στικάκι το δίκτυο και τον δίσκο του.",
-            ));
-            if ui.button(l.t("Save the drivers of this PC", "Αποθήκευση των drivers")).clicked() {
-                run = Some(true);
-            }
-        });
-        card(ui, |ui| {
-            ui.strong(l.t("2. Once, on any PC", "2. Μία φορά, σε έναν υπολογιστή"));
-            ui.label(l.t(
-                "Connect a USB stick of 8 GB or more. Everything on it is erased, after you confirm. \
-                 Make it again when you add a PC.",
-                "Σύνδεσε ένα USB από 8 GB και πάνω. Σβήνονται όλα όσα έχει, αφού το επιβεβαιώσεις. \
-                 Ξαναφτιάξ' το όταν προσθέσεις υπολογιστή.",
-            ));
-            if ui.button(l.t("Create the USB stick", "Δημιουργία USB")).clicked() {
-                run = Some(false);
-            }
-        });
-        if !self.form.s.system_image {
-            ui.colored_label(
-                WARN,
-                l.t(
-                    "The backup of this PC does not include Windows and the programs. Turn it on in the settings, \
-                     or the stick cannot rebuild this PC.",
-                    "Το backup αυτού του υπολογιστή δεν έχει τα Windows και τα προγράμματα. Ενεργοποίησέ το στις \
-                     ρυθμίσεις, αλλιώς το στικάκι δεν μπορεί να τον ξαναστήσει.",
-                ),
-            );
-        }
-        ui.weak(l.t(
-            "The stick contains no passwords. You need the NAS password and the encryption password to use it.",
-            "Το στικάκι δεν περιέχει κωδικούς. Για να το χρησιμοποιήσεις θα χρειαστείς τον κωδικό του NAS και τον \
-             κωδικό κρυπτογράφησης.",
-        ));
-        if let Some(export) = run {
-            self.notice = Some(if os::restore_usb(export) {
-                (GOOD, l.t("Continue in the window that opened.", "Συνέχισε στο παράθυρο που άνοιξε.").into())
-            } else {
-                (BAD, l.t("It did not start.", "Δεν ξεκίνησε.").into())
-            });
+        if !self.usb.page(ui, l, &self.client, self.form.s.system_image) {
+            self.notice = Some((WARN, declined(l).into()));
         }
     }
 
@@ -1067,6 +1034,15 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.events();
+        if self.usb.running() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.page = Page::Usb;
+            let t = self.lang.t(
+                "Wait until this ends, and then close the window.",
+                "Περίμενε να τελειώσει και μετά κλείσε το παράθυρο.",
+            );
+            self.notice = Some((WARN, t.into()));
+        }
         egui::SidePanel::left("nav").exact_width(190.0).resizable(false).show(ctx, |ui| {
             egui::TopBottomPanel::bottom("foot").show_separator_line(false).show_inside(ui, |ui| self.footer(ui));
             self.sidebar(ui);

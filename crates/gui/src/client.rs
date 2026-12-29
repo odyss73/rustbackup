@@ -4,7 +4,9 @@ use rustbackup_core::ipc;
 use rustbackup_core::proto::*;
 use rustbackup_core::route::Route;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub enum Event {
@@ -17,6 +19,7 @@ pub enum Event {
     /// The elevated copy has shown why.
     Refused,
     PasswordSaved(Result<PathBuf, String>),
+    Usb(crate::usb::UsbEvent),
 }
 
 /// How an action on the route to the NAS ended.
@@ -254,6 +257,25 @@ impl Client {
             std::thread::sleep(Duration::from_secs(1));
         });
         Self { tx, rx, ctx, demo }
+    }
+
+    pub fn is_demo(&self) -> bool {
+        self.demo
+    }
+
+    pub fn usb(&self, task: crate::usb::Task, stop: Arc<AtomicBool>) {
+        let (tx, ctx, demo) = (self.tx.clone(), self.ctx.clone(), self.demo);
+        std::thread::spawn(move || {
+            let send = |e| {
+                let _ = tx.send(e);
+                ctx.request_repaint();
+            };
+            if demo {
+                crate::usb::demo(&task, &stop, send)
+            } else {
+                crate::usb::work(&task, &stop, send)
+            }
+        });
     }
 
     pub fn route(&self, action: RouteAction, title: &'static str) {

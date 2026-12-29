@@ -1,0 +1,36 @@
+name: 'Temporary: USB only'
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  usb:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+    - run: rustup toolchain install stable --profile minimal --component clippy
+    - run: cargo build --workspace --release --locked
+    - name: Build the installer
+      shell: pwsh
+      run: "$ErrorActionPreference = 'Stop'\nNew-Item -ItemType Directory dist\\tools, get | Out-Null\nCopy-Item target/release/rustbackup.exe, target/release/rustbackup-service.exe, target/release/rustbackup-restore.exe, scripts/restore-usb.ps1, README.md, LICENSE, installer/THIRD-PARTY.txt dist\nfunction Get-Verified($Url, $File, $Sha256) {\n  Invoke-WebRequest $Url -OutFile $File\n  if ((Get-FileHash $File).Hash -ne $Sha256) { throw \"Checksum mismatch: $Url\" }\n}\nGet-Verified https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_windows_amd64.zip get\\restic.zip da948ad707ed690426473aaba2046cd61f8f90f6f0e7dab6be0d5796531de67d\nExpand-Archive get\\restic.zip get\\restic\nCopy-Item get\\restic\\restic_*.exe dist\\tools\\restic.exe\nGet-Verified https://github.com/rclone/rclone/releases/download/v1.74.2/rclone-v1.74.2-windows-amd64.zip get\\rclone.zip 71f376f47428bd467bf92e8bfe7fb36f4c108a4fc4edd3df30fc74dd409c7eef\nExpand-Archive get\\rclone.zip get\\rclone\nCopy-Item\
+        \ get\\rclone\\*\\rclone.exe dist\\tools\nGet-Verified https://wimlib.net/downloads/wimlib-1.14.5-windows-x86_64-bin.zip get\\wimlib.zip 2f446d6fa3866582175f1a22a7be198eeee0aec7aba5b4e04ad25c99eae2d265\nExpand-Archive get\\wimlib.zip dist\\tools\\wimlib\n$version = ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq rustbackup).version\n& \"${env:ProgramFiles(x86)}\\Inno Setup 6\\ISCC.exe\" /Qp \"/DVersion=$version\" \"/DStage=$PWD\\dist\" installer\\rustbackup.iss\nif ($LASTEXITCODE -ne 0) { throw 'The installer was not built.' }\nGet-FileHash rustbackup-setup.exe | Format-List\n"
+    - name: Install
+      shell: powershell
+      run: powershell -ExecutionPolicy Bypass -File scripts\setup-test.ps1
+    - name: Restore a PC onto a virtual disk
+      shell: powershell
+      run: powershell -ExecutionPolicy Bypass -File scripts\restore-test.ps1
+    - name: Create the restore USB on a virtual disk
+      id: usb
+      if: success() || failure()
+      shell: powershell
+      run: powershell -ExecutionPolicy Bypass -File scripts\usb-test.ps1
+    - name: Start a virtual PC from the restore USB
+      shell: powershell
+      if: github.event_name == 'push' && steps.usb.outcome == 'success' && !cancelled()
+      timeout-minutes: 25
+      run: powershell -ExecutionPolicy Bypass -File scripts\boot-test.ps1
+'on':
+  push:
+    branches:
+    - usb-in-panel

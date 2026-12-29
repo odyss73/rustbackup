@@ -22,7 +22,7 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const MARK: &str = "rustbackup-usb.tag";
@@ -218,10 +218,10 @@ impl App {
         loop {
             let p = nas.protocol;
             println!("NAS: {} ({})   folder: {}   user: {}", nas.host, p.name(), nas.share, nas.user);
-            if !reachable(&nas) {
+            if !ui::busy("Looking for the NAS", || reachable(&nas)) {
                 self.load_network_drivers();
             }
-            while !reachable(&nas) {
+            while !ui::busy("Looking for the NAS", || reachable(&nas)) {
                 println!("\nThe NAS does not answer. Is the network cable connected?");
                 let a = ui::ask("Enter = try again, W = Wi-Fi, A = other NAS address, D = a connected drive")?;
                 match a.to_ascii_lowercase().as_str() {
@@ -344,8 +344,7 @@ impl App {
                 options: vec![],
                 remote: false,
             };
-            println!("Reading the list of backups ...");
-            match restic.snapshots() {
+            match ui::busy("Reading the list of backups", || restic.snapshots()) {
                 Ok(snapshots) => return Ok(Opened { restic, snapshots }),
                 Err(e) => println!("{e:#}"),
             }
@@ -429,10 +428,11 @@ impl App {
     // ---------- writing ----------
 
     fn image(&self, restic: &Restic, image: &Snapshot, disk: &Disk, efi: char, windows: char) -> Result<()> {
-        println!("\nPreparing disk {} ...", disk.number);
         let script = std::env::temp_dir().join("rustbackup-disk.txt");
         std::fs::write(&script, plan::partition_script(disk.number, efi, windows))?;
-        quiet("diskpart", &[OsStr::new("/s"), script.as_os_str()])?;
+        ui::busy(&format!("\nPreparing disk {}", disk.number), || {
+            quiet("diskpart", &[OsStr::new("/s"), script.as_os_str()])
+        })?;
         let _ = std::fs::remove_file(&script);
         if os::disk_of(windows) != Some(disk.number) {
             bail!("Drive {windows}: did not appear on disk {}.", disk.number);
@@ -461,12 +461,17 @@ impl App {
                 return Err(e).context("Starting wimlib");
             }
         };
-        let copied = copy(source.stdout.take().unwrap(), apply.stdin.take().unwrap(), plan::bytes(image));
-        if copied.is_err() {
-            let _ = source.kill();
-        }
-        let (a, b) = (apply.wait()?, source.wait()?);
-        println!();
+        let (total, moved, all) = (plan::bytes(image), AtomicU64::new(0), AtomicBool::new(false));
+        let line = |t: Duration| describe_image(moved.load(Ordering::Relaxed), total, all.load(Ordering::Relaxed), t);
+        let (copied, a, b) = ui::watch(line, || {
+            let copied = copy(source.stdout.take().unwrap(), apply.stdin.take().unwrap(), &moved);
+            if copied.is_err() {
+                let _ = source.kill();
+            }
+            all.store(copied.is_ok(), Ordering::Relaxed);
+            (copied, apply.wait(), source.wait())
+        });
+        let (a, b) = (a?, b?);
         let tail = |n: &str| {
             let t = std::fs::read_to_string(logs.join(n)).unwrap_or_default();
             t.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no details").to_string()
@@ -482,7 +487,10 @@ impl App {
     }
 
     fn make_bootable(&self, efi: char, windows: char) -> Result<()> {
-        println!("Making the disk start by itself ...");
+        ui::busy("Making the disk start by itself", || self.boot_files(efi, windows))
+    }
+
+    fn boot_files(&self, efi: char, windows: char) -> Result<()> {
         let win = root(windows).join("Windows");
         let target = format!("{efi}:");
         let args = [win.as_os_str(), "/s".as_ref(), target.as_ref(), "/f".as_ref(), "UEFI".as_ref()];
@@ -510,7 +518,8 @@ impl App {
         let args = plan::files_args(&u.files, &target);
         loop {
             println!("\nRestoring the files. After an interruption, start from the USB stick again to continue.");
-            let mut last = Instant::now() - Duration::from_secs(1);
+            let start = Instant::now();
+            let mut last = start - Duration::from_secs(1);
             let r = restic.run(
                 JobKind::Restore,
                 &args,
@@ -520,7 +529,7 @@ impl App {
                 |p| {
                     if last.elapsed() >= Duration::from_millis(900) {
                         last = Instant::now();
-                        ui::progress(&describe(p));
+                        ui::progress(&describe(p, start.elapsed()));
                     }
                 },
             );
@@ -676,35 +685,44 @@ fn free_letters() -> Result<(char, char)> {
     free.next().zip(free.next()).map(|(w, e)| (e, w)).context("There are not enough free drive letters.")
 }
 
-fn copy(mut from: impl Read, mut to: impl Write, total: u64) -> Result<()> {
+fn copy(mut from: impl Read, mut to: impl Write, moved: &AtomicU64) -> Result<()> {
     let mut buf = vec![0; 1 << 20];
-    let (mut done, start) = (0u64, Instant::now());
-    let mut last = start;
     loop {
         let n = from.read(&mut buf).context("Reading the backup")?;
         if n == 0 {
             return to.flush().context("Writing Windows");
         }
         to.write_all(&buf[..n]).context("Writing Windows")?;
-        done += n as u64;
-        if last.elapsed() >= Duration::from_secs(1) {
-            last = Instant::now();
-            let speed = done as f64 / start.elapsed().as_secs_f64();
-            let part = if total > 0 { format!("{:.1}%  ", 100.0 * done as f64 / total as f64) } else { String::new() };
-            ui::progress(&format!("  {part}{}  {:.0} MB/s", ui::size(done), speed / 1e6));
-        }
+        moved.fetch_add(n as u64, Ordering::Relaxed);
     }
 }
 
-fn describe(p: &Progress) -> String {
-    let left = p.eta_seconds.map_or(String::new(), |s| format!("  {} h {:02} min left", s / 3600, s % 3600 / 60));
+fn describe_image(moved: u64, total: u64, all: bool, time: Duration) -> String {
+    let time_text = ui::clock(time);
+    if all {
+        return format!("  100%  finishing the files, this can take minutes  {time_text}");
+    }
+    if moved == 0 {
+        return format!("  waiting for the first data  {time_text}");
+    }
+    let part = if total > 0 { format!("{:.1}%  ", 100.0 * moved as f64 / total as f64) } else { String::new() };
+    let speed = moved as f64 / time.as_secs_f64().max(1.0) / 1e6;
+    format!("  {part}{} of {}  {speed:.0} MB/s  {time_text}", ui::size(moved), ui::size(total))
+}
+
+fn describe(p: &Progress, time: Duration) -> String {
+    if p.bytes_total == 0 {
+        return format!("  reading the backup  {}", ui::clock(time));
+    }
+    let left = p.eta_seconds.map_or(String::new(), |s| format!("  {}:{:02} h left", s / 3600, s % 3600 / 60));
     format!(
-        "  {:.1}%  {} of {}  {:.0} MB/s{left}  {} errors",
+        "  {:.1}%  {} of {}  {:.0} MB/s{left}  {} errors  {}",
         p.percent.unwrap_or(0.0),
         ui::size(p.bytes_done),
         ui::size(p.bytes_total),
         p.bytes_per_second / 1e6,
-        p.errors
+        p.errors,
+        ui::clock(time)
     )
 }
 
@@ -740,13 +758,13 @@ fn fix_registry(hive: &str, windows: char) -> Result<()> {
 }
 
 fn add_drivers(d: &plan::DriverSet, windows: char) {
-    println!("Adding the drivers of {} ...", d.name);
     let image = format!("/Image:{windows}:\\");
     let folder = format!("/Driver:{}", d.dir.display());
     let scratch = root(windows).join("rustbackup-scratch");
     let _ = std::fs::create_dir_all(&scratch);
     let temp = format!("/ScratchDir:{}", scratch.display());
-    if let Err(e) = quiet("dism", &[&image, "/Add-Driver", &folder, "/Recurse", &temp]) {
+    let add = || quiet("dism", &[&image, "/Add-Driver", &folder, "/Recurse", &temp]);
+    if let Err(e) = ui::busy(&format!("Adding the drivers of {} (can take minutes)", d.name), add) {
         let text = format!("{e:#}");
         let _ = std::fs::write(root(windows).join(LOGS).join("drivers.log"), &text);
         println!("Some drivers were not added. Windows can usually still start and find them itself.");

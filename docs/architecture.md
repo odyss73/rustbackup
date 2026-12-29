@@ -73,6 +73,11 @@ others `remote.rs` starts rclone: restic talks to `rclone serve restic`, and `St
 `scripts/restore-usb.ps1` takes the Windows RE image of the PC it runs on, adds the network and
 storage drivers of all PCs, restic, wimlib and `rustbackup-restore.exe`, and writes it to a stick.
 
+The panel runs the script as administrator, without a window, and shows the JSON lines it
+prints (`crates/gui/src/usb.rs`). It ends the script when nothing was reported, read or written for
+eight minutes. Drivers for graphics, sound and printers are left out: they are large, and Windows
+finds them itself after a restore.
+
 The storage holds one folder that no single PC owns:
 
 ```

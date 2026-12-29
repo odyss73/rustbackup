@@ -94,7 +94,8 @@ One USB stick serves all PCs that back up to the same share or drive. Each PC ne
 
 1. On every PC, open **Restore USB** in the panel and save its drivers. The stick needs them to
    find the network and the disk of that PC.
-2. On one PC, connect a USB stick of 8 GB or more and create it. Everything on it is erased.
+2. On one PC, connect a USB stick of 8 GB or more, choose it in the panel and create it.
+   Everything on it is erased.
    Create it again after you add a PC.
 3. To restore, start the PC from the stick. It asks for the NAS password, shows the computers
    that have a backup, and asks for the encryption password of the one you choose. Then you

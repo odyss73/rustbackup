@@ -1,12 +1,15 @@
 #requires -Version 5.1
 #requires -RunAsAdministrator
-# Creates the USB stick that restores any PC of this storage, or saves the drivers of
-# this PC for it (-ExportDrivers). Runs from the folder rustbackup is installed in.
+# Creates the USB stick that restores any PC of this storage (-Disk, -Id), saves the drivers
+# of this PC for it (-ExportDrivers) or lists the sticks (-ListSticks). The panel runs it
+# without a window: it asks nothing and reports in lines of JSON, see crates/gui/src/usb.rs.
 # ASCII only: Windows PowerShell 5.1 misreads other characters without a BOM.
 param(
     [switch]$ExportDrivers,
-    # Keep the window open at the end
-    [switch]$Pause,
+    [switch]$ListSticks,
+    # The stick to erase, as -ListSticks showed it
+    [int]$Disk = -1,
+    [string]$Id = '',
     # For the automatic tests: write to this virtual disk instead of a USB stick
     [int]$TestDisk = -1
 )
@@ -18,6 +21,29 @@ $Svc   = Join-Path $App 'rustbackup-service.exe'
 $Work  = Join-Path $env:ProgramData 'rustbackup\usb'
 $Mount = Join-Path $Work 'mount'
 $Wim   = Join-Path $Work 'boot.wim'
+
+function Report($Values) {
+    $json = ConvertTo-Json $Values -Compress -Depth 4
+    # Plain ASCII, so that the code page of the console does not matter
+    $json = [regex]::Replace($json, '[^ -~]', { param($c) '\u{0:x4}' -f [int]$c.Value[0] })
+    # When the panel is gone, the work still has to end properly
+    try { [Console]::Out.WriteLine($json) } catch { }
+}
+
+$StepCount = if ($ExportDrivers) { 4 } else { 11 }
+$StepNumber = 0
+$Clock = [Diagnostics.Stopwatch]::StartNew()
+
+function Start-Step([string]$Name) {
+    $script:StepNumber++
+    Report @{ step = $Name; number = $script:StepNumber; of = $StepCount }
+}
+
+function Show-Percent([long]$Done, [long]$Total) {
+    if ($Clock.ElapsedMilliseconds -lt 300 -and $Done -lt $Total) { return }
+    $Clock.Restart()
+    Report @{ percent = [int](100 * $Done / [Math]::Max($Total, 1)) }
+}
 
 function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
     # Tools may write to stderr; that must not become a terminating error
@@ -33,37 +59,83 @@ function Copy-Tree([string]$From, [string]$To, [switch]$Mirror) {
     if ($LASTEXITCODE -ge 8) { throw "Copying $From to $To failed." }
 }
 
+function Invoke-Dism([string[]]$Arguments) {
+    $ErrorActionPreference = 'Continue'
+    $said = New-Object Collections.Generic.List[string]
+    & dism.exe /English $Arguments 2>&1 | ForEach-Object {
+        if ("$_" -match '(\d+)[.,]\d+%') { Show-Percent $Matches[1] 100 } elseif ("$_".Trim()) { $said.Add("$_".Trim()) }
+    }
+    if ($LASTEXITCODE -ne 0) { throw "DISM failed: $(($said | Select-Object -Last 4) -join ' ')" }
+}
+
+# Copies the given folders one by one and shows how much of them is done
+function Copy-Folders($Folders, [scriptblock]$Target) {
+    $list = @($Folders | ForEach-Object {
+        @{ path = $_; bytes = [long](Get-ChildItem -LiteralPath $_ -Recurse -File -Force | Measure-Object Length -Sum).Sum }
+    })
+    $total = [long]0
+    foreach ($f in $list) { $total += $f.bytes }
+    $i = 0; $bytes = [long]0
+    foreach ($f in $list) {
+        # "name.inf_amd64_0123456789abcdef"
+        $name = (Split-Path $f.path -Leaf) -replace '_amd64_.*$', ''
+        Report @{ item = $name; done = $i; total = $list.Count; bytes = $bytes; bytes_total = $total }
+        Copy-Tree $f.path (& $Target $f.path)
+        $i++; $bytes += $f.bytes
+    }
+}
+
+function Get-Class([string]$Folder) {
+    foreach ($inf in Get-ChildItem -LiteralPath $Folder -File -Filter *.inf) {
+        $m = Select-String -LiteralPath $inf.FullName -Pattern '^\s*Class\s*=\s*"?(\w+)' | Select-Object -First 1
+        if ($m) { return $m.Matches[0].Groups[1].Value }
+    }
+}
+
+# Large, and not needed to start a PC. Windows finds them itself afterwards
+$TooLarge = 'Display', 'MEDIA', 'Extension', 'SoftwareComponent', 'Printer', 'PrintQueue', 'Camera', 'Image'
+function Get-NeededFolders([string]$Root) {
+    @(Get-ChildItem -LiteralPath $Root -Directory | Where-Object { $TooLarge -notcontains (Get-Class $_.FullName) } | ForEach-Object { $_.FullName })
+}
+
 function Open-Storage {
     # The service program connects this session to the share, so no password comes here
     return Invoke-Checked $Svc @('open-storage') | ConvertFrom-Json
 }
 
 function Save-Drivers($Storage) {
-    Write-Host '--- Saving the drivers of this PC ---'
+    Start-Step 'drivers-list'
     $tmp = Join-Path $Work 'export'
     if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-    Export-WindowsDriver -Online -Destination $tmp | Out-Null
-    # Network drivers that came with Windows itself are not part of that export
-    $inbox = Get-CimInstance Win32_PnPSignedDriver | Where-Object {
-        $_.DeviceClass -eq 'NET' -and $_.InfName -and $_.InfName -notlike 'oem*' -and $_.DeviceID -match '^(PCI|USB)'
-    }
-    foreach ($d in $inbox) {
-        Get-ChildItem (Join-Path $env:SystemRoot 'System32\DriverStore\FileRepository') -Directory -Filter ($d.InfName + '_amd64_*') |
-            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $tmp -Recurse -Force }
-    }
+    # From the registry and not from DISM or WMI: those can wait for minutes, for example
+    # while Windows Update works, and say nothing
+    $known = 'HKLM:\SYSTEM\DriverDatabase\DriverInfFiles'
+    $store = Join-Path $env:SystemRoot 'System32\DriverStore\FileRepository'
+    $names = @(Get-ChildItem -LiteralPath $known | ForEach-Object { $_.PSChildName } | Where-Object { $_ -match '^oem\d+\.inf$' })
+    # Network drivers that came with Windows itself are not part of that list
+    $names += Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue |
+        Where-Object { $_.GetValue('MatchingDeviceId') -match '^(PCI|USB)\\' } | ForEach-Object { $_.GetValue('InfPath') }
+    $folders = @($names | Where-Object { $_ } | Sort-Object -Unique | ForEach-Object {
+        $key = Get-Item -LiteralPath "$known\$_" -ErrorAction SilentlyContinue
+        if ($key) { @($key.GetValue('')) | Where-Object { $_ } | ForEach-Object { Join-Path $store $_ } }
+    } | Where-Object { (Test-Path -LiteralPath $_) -and $TooLarge -notcontains (Get-Class $_) } | Sort-Object -Unique)
+    if (-not $folders) { throw 'The list of drivers could not be read.' }
+    Start-Step 'drivers-copy'
+    Copy-Folders $folders { param($p) Join-Path $tmp (Split-Path $p -Leaf) }
     # The same value the USB stick reads, to recognise this model
     $model = "$((Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS').SystemProductName)".Trim()
     [ordered]@{ computer = $env:COMPUTERNAME; model = $model } | ConvertTo-Json |
         Set-Content -LiteralPath (Join-Path $tmp 'computer.json') -Encoding UTF8
-    $n = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter *.inf).Count
+    $script:DriverCount = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter *.inf).Count
+    Start-Step 'drivers-send'
     if ($Storage.root) {
         $dest = Join-Path $Storage.root "restore-kit\drivers\$env:COMPUTERNAME"
         New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        Copy-Folders @(Get-ChildItem -LiteralPath $tmp -Directory | ForEach-Object { $_.FullName }) { param($p) Join-Path $dest (Split-Path $p -Leaf) }
         Copy-Tree $tmp $dest -Mirror
     } else { Invoke-Checked $Svc @('drivers', 'push', $tmp) | Out-Null }
     Remove-Item -LiteralPath $tmp -Recurse -Force
-    Write-Host "DRIVERS SAVED for $env:COMPUTERNAME ($model): $n"
 }
 
 function Copy-WinRe {
@@ -94,11 +166,11 @@ function Test-StartDriver([string]$Inf) {
 }
 
 function New-BootImage($Storage, [string]$Drivers) {
-    Write-Host '--- Building the boot image (several minutes) ---'
+    Start-Step 'image-open'
     if (Get-WindowsImage -Mounted | Where-Object { $_.Path -eq $Mount }) { Dismount-WindowsImage -Path $Mount -Discard | Out-Null }
     New-Item -ItemType Directory -Path $Mount -Force | Out-Null
     Copy-WinRe
-    Mount-WindowsImage -ImagePath $Wim -Index 1 -Path $Mount | Out-Null
+    Invoke-Dism '/Mount-Image', "/ImageFile:$Wim", '/Index:1', "/MountDir:$Mount"
     $saved = $false
     try {
         $sys = Join-Path $Mount 'Windows\System32'
@@ -108,11 +180,17 @@ function New-BootImage($Storage, [string]$Drivers) {
             if ((Test-Path -LiteralPath $from) -and -not (Test-Path -LiteralPath (Join-Path $sys $dll))) { Copy-Item -LiteralPath $from -Destination $sys }
         }
         Invoke-Checked dism.exe @("/Image:$Mount", '/Set-ScratchSpace:512') | Out-Null
+        Start-Step 'image-drivers'
         # -File, because the names of driver folders can end in .inf too
-        foreach ($inf in Get-ChildItem -LiteralPath $Drivers -Recurse -File -Filter *.inf | Where-Object { Test-StartDriver $_.FullName }) {
-            try { Add-WindowsDriver -Path $Mount -Driver $inf.FullName | Out-Null; Write-Host "  driver OK: $($inf.Name)" }
-            catch { Write-Host "  driver skipped: $($inf.Name) ($($_.Exception.Message))" }
+        $infs = @(Get-ChildItem -LiteralPath $Drivers -Recurse -File -Filter *.inf | Where-Object { Test-StartDriver $_.FullName })
+        $i = 0
+        foreach ($inf in $infs) {
+            Report @{ item = $inf.Name; done = $i; total = $infs.Count }
+            try { Add-WindowsDriver -Path $Mount -Driver $inf.FullName | Out-Null }
+            catch { Report @{ skipped = $inf.Name; reason = "$($_.Exception.Message)" } }
+            $i++
         }
+        Start-Step 'image-save'
         $dir = Join-Path $Mount 'rustbackup'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         Copy-Item -LiteralPath (Join-Path $App 'rustbackup-restore.exe'), (Join-Path $App 'tools\restic.exe') -Destination $dir -Force
@@ -127,12 +205,28 @@ function New-BootImage($Storage, [string]$Drivers) {
             (Get-Item -LiteralPath $shell -Force).Attributes = 'Normal'
         }
         Set-Content -LiteralPath $shell -Value '[LaunchApps]', '%SYSTEMDRIVE%\rustbackup\rustbackup-restore.exe' -Encoding ASCII
-        Dismount-WindowsImage -Path $Mount -Save | Out-Null
+        Invoke-Dism '/Unmount-Image', "/MountDir:$Mount", '/Commit'
         $saved = $true
     } finally {
         if (-not $saved) { Dismount-WindowsImage -Path $Mount -Discard -ErrorAction SilentlyContinue | Out-Null }
     }
-    Write-Host ('Boot image ready: {0:N0} MB' -f ((Get-Item -LiteralPath $Wim).Length / 1e6))
+}
+
+function Get-StickId($d) {
+    -join ([Text.Encoding]::UTF8.GetBytes("$($d.UniqueId)|$($d.SerialNumber)|$($d.Size)") | ForEach-Object { '{0:x2}' -f $_ })
+}
+
+function Get-Sticks {
+    Get-Disk | Where-Object { $_.BusType -eq 'USB' -and $_.Size -ge 7e9 -and -not $_.IsBoot -and -not $_.IsSystem }
+}
+
+function Show-Sticks {
+    $list = foreach ($d in Get-Sticks) {
+        $volumes = @($d | Get-Partition -ErrorAction SilentlyContinue | Where-Object { [int][char]$_.DriveLetter } |
+            ForEach-Object { "$($_.DriveLetter): $(($_ | Get-Volume -ErrorAction SilentlyContinue).FileSystemLabel)".Trim() })
+        @{ disk = [int]$d.Number; id = (Get-StickId $d); name = "$($d.FriendlyName)".Trim(); size = [long]$d.Size; volumes = $volumes }
+    }
+    Report @{ sticks = @($list | Where-Object { $_ }) }
 }
 
 function Select-Stick {
@@ -141,19 +235,35 @@ function Select-Stick {
         if ($d.BusType -ne 'File Backed Virtual') { throw '-TestDisk accepts virtual disks only.' }
         return $d
     }
-    Write-Host ''
-    Write-Host '--- USB sticks connected now ---'
-    $usb = @(Get-Disk | Where-Object { $_.BusType -eq 'USB' -and $_.Size -ge 7e9 -and -not $_.IsBoot -and -not $_.IsSystem })
-    if ($usb.Count -eq 0) { throw 'No USB stick of 8 GB or more. Connect it and start again.' }
-    $sizeCol = @{ n = 'SizeGB'; e = { [int]($_.Size / 1e9) } }
-    $letterCol = @{ n = 'Letters'; e = { ($_ | Get-Partition -ErrorAction SilentlyContinue | Where-Object { [int][char]$_.DriveLetter } | ForEach-Object { $_.DriveLetter }) -join ' ' } }
-    $usb | Format-Table -AutoSize -Property @('Number', 'FriendlyName', $sizeCol, $letterCol) | Out-Host
-    $n = Read-Host 'Number of the USB stick to use'
-    $stick = $usb | Where-Object { "$($_.Number)" -eq $n } | Select-Object -First 1
-    if (-not $stick) { throw 'That number is not in the list. Nothing was erased.' }
-    Write-Host ('EVERYTHING on {0} ({1} GB) will be PERMANENTLY ERASED.' -f $stick.FriendlyName, [int]($stick.Size / 1e9))
-    if ((Read-Host "Type ERASE $n to continue") -cne "ERASE $n") { throw 'Cancelled. Nothing was erased.' }
-    return $stick
+    $d = Get-Sticks | Where-Object { $_.Number -eq $Disk -and (Get-StickId $_) -eq $Id } | Select-Object -First 1
+    if (-not $d) { throw 'The chosen USB stick is not connected any more. Nothing was erased.' }
+    return $d
+}
+
+# Writes past the cache of Windows, so that the progress is that of the stick
+function Copy-File([string]$From, [string]$To) {
+    $in = [IO.File]::OpenRead($From)
+    try {
+        $out = New-Object IO.FileStream($To, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::WriteThrough)
+        try {
+            $buffer = New-Object byte[] 4MB
+            while (($n = $in.Read($buffer, 0, $buffer.Length)) -gt 0) { $out.Write($buffer, 0, $n); Show-Percent $in.Position $in.Length }
+        } finally { $out.Dispose() }
+    } finally { $in.Dispose() }
+}
+
+function Get-Sum([string]$File) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $in = [IO.File]::OpenRead($File)
+    try {
+        $buffer = New-Object byte[] 4MB
+        while (($n = $in.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            [void]$sha.TransformBlock($buffer, 0, $n, $buffer, 0)
+            Show-Percent $in.Position $in.Length
+        }
+        [void]$sha.TransformFinalBlock($buffer, 0, 0)
+        return [BitConverter]::ToString($sha.Hash)
+    } finally { $in.Dispose(); $sha.Dispose() }
 }
 
 function New-BootMenu([string]$File) {
@@ -178,11 +288,15 @@ function New-BootMenu([string]$File) {
 }
 
 function Write-Stick($Stick, [string]$Drivers) {
+    Start-Step 'stick-write'
     # Building the image took minutes, so the stick is checked again right before it is erased
     $now = Get-Disk -Number $Stick.Number -ErrorAction SilentlyContinue
     if (-not $now -or $now.BusType -ne $Stick.BusType -or $now.UniqueId -ne $Stick.UniqueId -or $now.Size -ne $Stick.Size) {
         throw 'The USB stick changed meanwhile. Nothing was erased.'
     }
+    $need = (Get-Item -LiteralPath $Wim).Length + (Get-ChildItem -LiteralPath $Drivers -Recurse -File | Measure-Object Length -Sum).Sum
+    $room = [Math]::Min(30000MB, $Stick.Size)
+    if ($need + 300MB -gt $room) { throw ('The stick needs {0:N0} GB of space. Nothing was erased.' -f [Math]::Ceiling(($need + 300MB) / 1e9)) }
     $size = [int][Math]::Min(30000, [Math]::Floor($Stick.Size / 1MB) - 16)
     $script = Join-Path $Work 'diskpart.txt'
     Set-Content -LiteralPath $script -Encoding ASCII -Value "select disk $($Stick.Number)", 'online disk noerr',
@@ -198,53 +312,76 @@ function Write-Stick($Stick, [string]$Drivers) {
     if (-not $letter) { throw 'Windows gave no drive letter to the USB stick.' }
     $u = "${letter}:\"
 
-    Write-Host "--- Writing the USB stick ($u) ---"
     New-Item -ItemType Directory -Path "${u}EFI\Boot", "${u}EFI\Microsoft\Boot", "${u}boot", "${u}sources" -Force | Out-Null
     $boot = Join-Path $env:SystemRoot 'Boot'
     Copy-Item -LiteralPath "$boot\EFI\bootmgfw.efi" -Destination "${u}EFI\Boot\bootx64.efi" -Force
     Copy-Item -LiteralPath "$boot\DVD\EFI\boot.sdi" -Destination "${u}boot\boot.sdi" -Force
     if (Test-Path -LiteralPath "$boot\Fonts") { Copy-Item -LiteralPath "$boot\Fonts" -Destination "${u}EFI\Microsoft\Boot" -Recurse -Force }
-    Copy-Item -LiteralPath $Wim -Destination "${u}sources\boot.wim" -Force
+    Copy-File $Wim "${u}sources\boot.wim"
+    Start-Step 'stick-drivers'
+    Copy-Folders @(Get-ChildItem -LiteralPath $Drivers -Directory | Get-ChildItem -Directory | ForEach-Object { $_.FullName }) {
+        param($p) "${u}restore-kit\drivers" + $p.Substring($Drivers.TrimEnd('\').Length)
+    }
     Copy-Tree $Drivers "${u}restore-kit\drivers"
     Set-Content -LiteralPath "${u}rustbackup-usb.tag" -Value 'rustbackup restore USB' -Encoding ASCII
     $bcd = Join-Path $Work 'BCD'
     New-BootMenu $bcd
     Copy-Item -LiteralPath $bcd -Destination "${u}EFI\Microsoft\Boot\BCD" -Force
 
-    Write-Host 'Verifying ...'
-    if ((Get-FileHash -LiteralPath $Wim).Hash -ne (Get-FileHash -LiteralPath "${u}sources\boot.wim").Hash) {
+    Start-Step 'stick-check'
+    if ((Get-Sum $Wim) -ne (Get-Sum "${u}sources\boot.wim")) {
         throw 'The USB stick did not keep the data correctly. Use another one.'
     }
-    Write-Host "USB READY ($u). It contains no passwords."
 }
 
 function New-Stick {
     if (-not (Test-Path -LiteralPath (Join-Path $App 'tools\wimlib\wimlib-imagex.exe'))) { throw 'wimlib is missing. Install rustbackup again.' }
+    # A wrong choice should show now and not after minutes
+    $stick = Select-Stick
+    Start-Step 'connect'
     $storage = Open-Storage
     # Refreshes this PC every time, so that one forgotten step does not matter here
     Save-Drivers $storage
+    Start-Step 'drivers-fetch'
     $drivers = Join-Path $Work 'drivers'
     if (Test-Path -LiteralPath $drivers) { Remove-Item -LiteralPath $drivers -Recurse -Force }
     New-Item -ItemType Directory -Path $drivers -Force | Out-Null
-    if ($storage.root) { Copy-Tree (Join-Path $storage.root 'restore-kit\drivers') $drivers -Mirror }
-    else { Invoke-Checked $Svc @('drivers', 'pull', $drivers) | Out-Null }
-    Write-Host 'The stick will know the hardware of:'
-    Get-ChildItem -LiteralPath $drivers -Directory | ForEach-Object { Write-Host "  $($_.Name)" }
-    $stick = Select-Stick
+    if ($storage.root) {
+        $all = Join-Path $storage.root 'restore-kit\drivers'
+        # An older version saved every driver, so the choice is made again here
+        foreach ($pc in Get-ChildItem -LiteralPath $all -Directory) {
+            $dest = Join-Path $drivers $pc.Name
+            New-Item -ItemType Directory -Path $dest -Force | Out-Null
+            Get-ChildItem -LiteralPath $pc.FullName -File -Filter computer.json | Copy-Item -Destination $dest
+        }
+        $needed = @(Get-ChildItem -LiteralPath $all -Directory | ForEach-Object { Get-NeededFolders $_.FullName })
+        Copy-Folders $needed { param($p) Join-Path (Join-Path $drivers (Split-Path (Split-Path $p) -Leaf)) (Split-Path $p -Leaf) }
+    } else { Invoke-Checked $Svc @('drivers', 'pull', $drivers) | Out-Null }
+    $computers = @(Get-ChildItem -LiteralPath $drivers -Directory | ForEach-Object { $_.Name })
     New-BootImage $storage $drivers
     Write-Stick $stick $drivers
     Remove-Item -LiteralPath $Wim, $drivers -Recurse -Force -ErrorAction SilentlyContinue
+    Report @{ finished = $true; computers = $computers }
 }
 
 $failed = $false
+$lock = New-Object Threading.Mutex($false, 'Global\rustbackup-usb')
 try {
     if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Only 64-bit Intel and AMD PCs are supported.' }
-    New-Item -ItemType Directory -Path $Work -Force | Out-Null
-    if ($ExportDrivers) { Save-Drivers (Open-Storage) } else { New-Stick }
+    if ($ListSticks) { Show-Sticks }
+    else {
+        # A program that ended without giving the lock back does not hold it any more
+        try { $mine = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $mine = $true }
+        if (-not $mine) { throw 'This is already running in another window. Wait until it ends.' }
+        New-Item -ItemType Directory -Path $Work -Force | Out-Null
+        if ($ExportDrivers) {
+            Start-Step 'connect'
+            Save-Drivers (Open-Storage)
+            Report @{ finished = $true; drivers = $DriverCount }
+        } else { New-Stick }
+    }
 } catch {
     $failed = $true
-    Write-Host ''
-    Write-Host "STOPPED: $($_.Exception.Message)" -ForegroundColor Red
+    Report @{ error = "$($_.Exception.Message)".Trim() }
 }
-if ($Pause) { Read-Host 'Press Enter to close' | Out-Null }
 if ($failed) { exit 1 }
