@@ -2,8 +2,8 @@
 
 Backups for Windows that **continue after an interruption** instead of starting over.
 
-A Windows service runs in the background and backs up your drives to a NAS or a
-folder. A small control panel shows what it is doing and lets you pause it,
+A Windows service runs in the background and backs up your drives to a NAS, another
+server or a folder. A small control panel shows what it is doing and lets you pause it,
 change its settings and restore files. The interface speaks English and Greek.
 
 ![The overview page, with demo data](docs/images/overview.png)
@@ -30,7 +30,8 @@ only what is missing, plus the few pieces that were on their way at that moment.
 - Never writes over existing files during a restore.
 
 rustbackup is written in Rust. The storage engine is
-[restic](https://restic.net), and system images use [wimlib](https://wimlib.net).
+[restic](https://restic.net), system images use [wimlib](https://wimlib.net), and
+[rclone](https://rclone.org) talks to SFTP, FTP and WebDAV servers.
 Your backups are ordinary restic repositories, so you can open them without rustbackup.
 
 ## Install
@@ -56,7 +57,26 @@ The settings can create a random one for you and save it to a file, for example 
 Once a password is set it is locked. **Change password** gives the backups you already have a new
 one, and rustbackup refuses a password that does not open them.
 
+## Protocols
+
+Choose one in the settings. A Windows share is the default.
+
+| Protocol | Notes |
+|---|---|
+| Samba / Windows share (SMB) | Every NAS has it |
+| SFTP (SSH) | Encrypted. The password goes only to the server that you saved |
+| FTPS, WebDAV over HTTPS | Encrypted. The settings can accept a certificate that the NAS made itself |
+| FTP, WebDAV over HTTP | The NAS password travels unencrypted. The backups themselves are always encrypted |
+| NFS | No password. Needs the NFS client of Windows, which Windows Home does not have |
+
+TFTP and the rsync protocol cannot hold these backups: TFTP can neither list nor delete files, and
+rsync copies whole folders but does not serve parts of files. A NAS with rsync over SSH usually has
+SFTP too.
+
 ## Limits
+
+- The restore USB cannot use NFS. It asks for the same folder as a Windows share or through SFTP.
+- The JSON file with another way to the NAS works only with a Windows share.
 
 - One PC per folder. On a NAS, every PC makes its own one, named after the PC, so all of them can
   use the same share and user. After an interruption, rustbackup removes the locks it finds there.
@@ -102,8 +122,8 @@ cargo run -p rustbackup -- --demo     # the panel with invented data, no service
 cargo test
 ```
 
-The engine and the panel also build on Linux. Set `RUSTBACKUP_TEST_RESTIC` to the path
-of a restic binary to run the end-to-end tests. See [docs/architecture.md](docs/architecture.md)
+The engine and the panel also build on Linux. Set `RUSTBACKUP_TEST_RESTIC` and
+`RUSTBACKUP_TEST_RCLONE` to the paths of the two programs to run the end-to-end tests. See [docs/architecture.md](docs/architecture.md)
 for how the parts fit together, and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Roadmap
@@ -115,5 +135,5 @@ for how the parts fit together, and [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-[MIT](LICENSE). restic and wimlib are separate programs with their own licenses and are
+[MIT](LICENSE). restic, rclone and wimlib are separate programs with their own licenses and are
 included in the installer.

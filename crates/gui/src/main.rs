@@ -1273,14 +1273,15 @@ fn protocol_part(ui: &mut egui::Ui, l: Lang, f: &mut Form) {
     let before = f.protocol;
     ui.horizontal(|ui| {
         label(ui, l.t("Protocol", "Πρωτόκολλο"));
-        egui::ComboBox::from_id_salt("protocol").width(340.0).selected_text(protocol_name(l, f.protocol)).show_ui(
-            ui,
-            |ui| {
+        egui::ComboBox::from_id_salt("protocol")
+            .width(348.0)
+            .height(320.0)
+            .selected_text(protocol_name(l, f.protocol))
+            .show_ui(ui, |ui| {
                 for p in Protocol::ALL {
                     ui.selectable_value(&mut f.protocol, p, protocol_name(l, p));
                 }
-            },
-        );
+            });
     });
     if f.protocol != before {
         f.port.clear();

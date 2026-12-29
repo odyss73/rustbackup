@@ -7,7 +7,7 @@
         |  child processes in a job object, JSON on stdout
  restic.exe  <---- wimlib-imagex.exe (system image, streamed)
         |
- repository on a NAS share or in a folder
+ repository on a NAS share, in a folder, or behind rclone.exe on an SFTP, FTP or WebDAV server
 ```
 
 | Crate | Contents |
@@ -48,6 +48,17 @@ unfinished and runs again without waiting for its usual time.
 `route.rs` holds an optional second way to the same repository, loaded from a JSON file and described
 in [remote-route.md](remote-route.md). `reach` in `engine.rs` decides before each job: local network,
 route, or wait.
+
+## Protocols
+
+`Nas::protocol` in `config.rs` names the protocol. Windows opens SMB and NFS as folders. For the
+others `remote.rs` starts rclone: restic talks to `rclone serve restic`, and `Storage` in
+`restore_kit.rs` reads and writes the few files that rustbackup keeps next to the repositories.
+
+- rclone gets everything through its environment and uses no configuration file.
+- When the settings are saved, `host_key` asks an SFTP server for its public key. rclone then
+  refuses any other server before it sends the password.
+- The free space is read once for each job, and FTP does not tell it.
 
 ## Rules that protect data
 

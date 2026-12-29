@@ -390,6 +390,7 @@ fn an_image_reports_an_estimated_percentage() {
     }
     let restic = Restic {
         exe: rig.restic.clone(),
+        rclone: None,
         repository: rig.repo().to_string_lossy().into(),
         password: PASSWORD.into(),
         cache: rig.dir.path().join("cache"),
