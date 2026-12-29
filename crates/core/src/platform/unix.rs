@@ -70,6 +70,8 @@ impl SystemMutex {
 pub fn mac_of(_: &str) -> Option<String> {
     None
 }
+pub fn disconnect_share(_: &Nas) {}
+
 pub fn connect_share(_: &Nas, _: &str) -> Result<(), ShareError> {
     Err(ShareError::Other("Shares are supported on Windows only".into()))
 }

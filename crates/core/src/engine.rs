@@ -890,12 +890,15 @@ impl Engine {
         if settings.nas.is_some() && c.nas_password.is_empty() {
             bail!("The NAS password is missing.");
         }
+        // The connection is tried whenever it may have changed
+        let new_nas = settings.nas.is_some() && (new_login || c.settings.nas != settings.nas);
+        if let Some(old) = c.settings.nas.as_ref().filter(|_| new_nas && self.lock().job.is_none()) {
+            platform::disconnect_share(old);
+        }
         if automatic {
             settings.repository = self.own_folder(&c, &settings)?;
         }
         let moved = !c.settings.repository.is_empty() && c.settings.repository_url() != settings.repository_url();
-        // The connection is tried whenever it may have changed
-        let new_nas = settings.nas.is_some() && (new_login || c.settings.nas != settings.nas);
         let mut holds_backups = false;
         c.settings = settings;
         if moved {

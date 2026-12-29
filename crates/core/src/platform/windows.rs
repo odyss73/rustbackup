@@ -351,6 +351,12 @@ pub fn mac_of(host: &str) -> Option<String> {
     (rc == 0 && len == 6).then(|| mac[..6].iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join("-"))
 }
 
+/// Windows allows one user for each server, so the old login has to go before another one is used.
+pub fn disconnect_share(nas: &Nas) {
+    // SAFETY: valid string
+    unsafe { WNetCancelConnection2W(wide(&nas.root()).as_ptr(), 0, 1) };
+}
+
 pub fn connect_share(nas: &Nas, password: &str) -> Result<(), ShareError> {
     let root = wide(&nas.root());
     // Naming the server makes Windows treat the user as an account of the NAS
@@ -366,9 +372,13 @@ pub fn connect_share(nas: &Nas, password: &str) -> Result<(), ShareError> {
         }
     };
     let mut rc = connect();
-    if rc == ERROR_SESSION_CREDENTIAL_CONFLICT {
-        // SAFETY: valid string
-        unsafe { WNetCancelConnection2W(root.as_ptr(), 0, 1) };
+    for _ in 0..5 {
+        if rc != ERROR_SESSION_CREDENTIAL_CONFLICT {
+            break;
+        }
+        disconnect_share(nas);
+        // Windows may keep the old session for a moment
+        std::thread::sleep(std::time::Duration::from_secs(1));
         rc = connect();
     }
     if rc == 0 {
