@@ -282,9 +282,12 @@ fn a_missing_folder_is_named() {
     assert!(e.contains("Typo") && e.contains("does not exist"), "{e}");
 }
 
+/// Windows updates the sizes in a folder late, so each file is asked.
 fn size(p: &Path) -> u64 {
     let Ok(d) = fs::read_dir(p) else { return 0 };
-    d.flatten().map(|e| if e.path().is_dir() { size(&e.path()) } else { e.metadata().map_or(0, |m| m.len()) }).sum()
+    d.flatten()
+        .map(|e| if e.path().is_dir() { size(&e.path()) } else { fs::metadata(e.path()).map_or(0, |m| m.len()) })
+        .sum()
 }
 
 /// Pause, then a restart of the computer in the middle of an upload.
