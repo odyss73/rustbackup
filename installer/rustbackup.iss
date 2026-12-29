@@ -37,6 +37,8 @@ en.StillRunning=The rustbackup service did not stop. Restart Windows and run thi
 el.StillRunning=Η υπηρεσία rustbackup δεν σταμάτησε. Κάνε επανεκκίνηση των Windows και τρέξε ξανά αυτό το αρχείο.
 en.NotStarted=The rustbackup service did not start. Restart Windows. If that does not help, run this again.
 el.NotStarted=Η υπηρεσία rustbackup δεν ξεκίνησε. Κάνε επανεκκίνηση των Windows. Αν δεν διορθωθεί, τρέξε ξανά αυτό το αρχείο.
+en.BackupRuns=A backup is running now. The update stops it and this step starts again afterwards, although nothing that is already stored is sent again. A backup of Windows and the programs loses the most time.%n%nIt is better to wait until it ends. Update now anyway?
+el.BackupRuns=Τώρα τρέχει ένα backup. Η ενημέρωση το σταματά και μετά αυτό το βήμα ξαναρχίζει, αλλά όσα έχουν ήδη αποθηκευτεί δεν ξαναστέλνονται. Το backup των Windows και των προγραμμάτων χάνει τον περισσότερο χρόνο.%n%nΕίναι καλύτερα να περιμένεις να τελειώσει. Να γίνει η ενημέρωση τώρα;
 
 [Files]
 Source: "{#Stage}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
@@ -63,6 +65,20 @@ function ServiceRuns(): Boolean;
 begin
   Result := RunHidden(ExpandConstant('{cmd}'),
     '/C sc query rustbackup | findstr /C:RUNNING /C:_PENDING') = 0;
+end;
+
+{ The status names a job only while one runs or is paused }
+function BackupRuns(): Boolean;
+begin
+  Result := RunHidden(ExpandConstant('{cmd}'), '/C ""' +
+    ExpandConstant('{autopf}\rustbackup\rustbackup-service.exe') + '" status | findstr /R /C:"job.: {""') = 0;
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  Result := True;
+  if BackupRuns() then
+    Result := SuppressibleMsgBox(CustomMessage('BackupRuns'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDYES) = IDYES;
 end;
 
 { A running job ends here. The service continues it after the update. }
