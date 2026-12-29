@@ -49,7 +49,7 @@ pub fn import(dir: &Path) -> Result<Config> {
             }
         }
     }
-    Ok(Config { settings, nas_password: old.nas_password, repository_password: old.repo_password })
+    Ok(Config { settings, nas_password: old.nas_password, repository_password: old.repo_password, route: None })
 }
 
 fn stamp(p: &Path) -> Option<DateTime<Local>> {

@@ -37,10 +37,12 @@ pub fn status() -> Status {
         },
         next_run: Some(now - Duration::hours(1)),
         nas_online: Some(true),
+        route: Some("Tailscale".into()),
         storage_free: Some(8_796_000_000_000),
         storage_total: Some(16_162_000_000_000),
         on_ac_power: Some(true),
         keep_display_on: false,
+        password_set: true,
     }
 }
 
@@ -55,6 +57,7 @@ pub fn reply(r: &Request) -> Response {
                 total,
                 free,
                 included,
+                backed_up: included && root == "C:\\",
             };
             Response::Drives(vec![
                 d("C:\\", "Windows", "NTFS", 1000 * gb, 240 * gb, true),

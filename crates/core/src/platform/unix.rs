@@ -38,6 +38,15 @@ impl Group {
     pub fn disk_priority(&self, _: &Child) -> Option<u32> {
         None
     }
+    /// Freezes all processes of the group where they are.
+    pub fn suspend(&self) -> bool {
+        // SAFETY: as in `kill`
+        unsafe { libc::kill(-self.0, libc::SIGSTOP) == 0 }
+    }
+    pub fn resume(&self) {
+        // SAFETY: as in `kill`
+        unsafe { libc::kill(-self.0, libc::SIGCONT) };
+    }
     pub fn kill(&self, _: &mut Child) {
         // SAFETY: signals the process group that `prepare` created for this child
         unsafe { libc::kill(-self.0, libc::SIGKILL) };
@@ -61,6 +70,8 @@ impl SystemMutex {
 pub fn mac_of(_: &str) -> Option<String> {
     None
 }
+pub fn disconnect_share(_: &Nas) {}
+
 pub fn connect_share(_: &Nas, _: &str) -> Result<(), ShareError> {
     Err(ShareError::Other("Shares are supported on Windows only".into()))
 }
@@ -72,6 +83,9 @@ pub fn space(path: &str) -> Option<(u64, u64)> {
         (libc::statvfs(c.as_ptr(), &mut s) == 0)
             .then(|| (s.f_bavail as u64 * s.f_frsize as u64, s.f_blocks as u64 * s.f_frsize as u64))
     }
+}
+pub fn machine_id() -> Option<String> {
+    None
 }
 pub fn on_ac_power() -> Option<bool> {
     None
@@ -85,5 +99,6 @@ pub fn drives(sources: &[String]) -> Vec<Drive> {
         total,
         free,
         included: !sources.is_empty(),
+        backed_up: false,
     }]
 }

@@ -1,6 +1,7 @@
 //! Messages between the service and its clients: one JSON line each way per connection.
 
 use crate::config::Settings;
+use crate::route::Route;
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +20,8 @@ pub enum Phase {
     /// No configuration yet.
     #[default]
     NeedsSetup,
+    /// Set up, and waiting for the user to start the first backup.
+    Ready,
     Idle,
     /// A backup is due but the NAS is not on this network.
     WaitingForNas,
@@ -51,6 +54,8 @@ pub struct Progress {
     /// Seconds without any progress at all.
     pub idle_seconds: u64,
     pub disk_priority: Option<u32>,
+    /// Paused in place. It continues from this very point.
+    pub held: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -68,6 +73,12 @@ pub struct History {
     pub maintenance_ok: Option<DateTime<Local>>,
     /// A run was cut off, so stored data may not be indexed yet.
     pub incomplete: bool,
+    /// Started and not completed yet. These run again without waiting for their usual time.
+    pub unfinished: Vec<JobKind>,
+    /// Backups may run although none was completed here yet.
+    pub started: bool,
+    /// What the last completed file backup covered. `None` before version 0.5.
+    pub sources: Option<Vec<String>>,
     pub paused: bool,
     pub login_failed: bool,
     pub last_error: Option<String>,
@@ -84,10 +95,14 @@ pub struct Status {
     pub history: History,
     pub next_run: Option<DateTime<Local>>,
     pub nas_online: Option<bool>,
+    /// Name of the way to the NAS from other networks, when one is loaded.
+    pub route: Option<String>,
     pub storage_free: Option<u64>,
     pub storage_total: Option<u64>,
     pub on_ac_power: Option<bool>,
     pub keep_display_on: bool,
+    /// An encryption password is stored, so another one must not replace it by accident.
+    pub password_set: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -99,6 +114,9 @@ pub struct Drive {
     pub total: u64,
     pub free: u64,
     pub included: bool,
+    /// Part of the last completed backup.
+    #[serde(default)]
+    pub backed_up: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -139,23 +157,41 @@ pub enum Request {
     },
     Pause,
     Resume,
-    /// `None` keeps the stored password.
+    /// `None` keeps the stored password. A new one is refused when it does not open the backups.
     Configure {
         settings: Settings,
         nas_password: Option<String>,
         repository_password: Option<String>,
+    },
+    /// Gives the existing backups a new encryption password.
+    ChangePassword {
+        new: String,
     },
     Restore {
         snapshot: String,
         folder: String,
         target: String,
     },
+    /// Loads another way to the NAS, or removes it.
+    SetRoute {
+        route: Option<Box<Route>>,
+    },
+    /// Opens the repository through the route.
+    TestRoute,
 }
 
 impl Request {
     /// These can expose files of other users or change what runs as LocalSystem.
     pub fn needs_admin(&self) -> bool {
-        matches!(self, Self::Configure { .. } | Self::Restore { .. } | Self::Log { .. })
+        matches!(
+            self,
+            Self::Configure { .. }
+                | Self::ChangePassword { .. }
+                | Self::Restore { .. }
+                | Self::Log { .. }
+                | Self::SetRoute { .. }
+                | Self::TestRoute
+        )
     }
 }
 

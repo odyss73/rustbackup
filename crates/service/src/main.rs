@@ -4,6 +4,7 @@ use anyhow::{bail, Context, Result};
 use rustbackup_core::config::{Config, Nas, Settings};
 use rustbackup_core::engine::Engine;
 use rustbackup_core::proto::{JobKind, Request, Response};
+use rustbackup_core::route::Route;
 use rustbackup_core::{ipc, legacy, paths::Paths, platform, restore_kit};
 use std::sync::Arc;
 
@@ -15,6 +16,8 @@ rustbackup-service - background backup service
 
   install                  register and start the service (administrator)
   uninstall                stop and remove the service (administrator)
+  setup                    for the installer: take over older settings, then install or
+                           start the service (administrator)
   import-laptopbackup      take over the settings of the LaptopBackup script
   foreground               run in this window, for development
 
@@ -26,10 +29,15 @@ rustbackup-service - background backup service
   log [files|image|maintenance|restore]
   configure OPTIONS        passwords come from RUSTBACKUP_REPO_PASSWORD
                            and RUSTBACKUP_NAS_PASSWORD
-      --repository PATH    local folder, or folder inside the NAS share
+      --repository PATH    local folder, or folder inside the NAS share. Without it, each
+                           computer gets its own folder in the share
       --source PATH        repeat for each folder or drive
       --nas HOST SHARE USER
       --image              also back up Windows and the programs
+
+  route import FILE        another way to the same NAS repository from other networks,
+                           see docs/remote-route.md (administrator)
+  route test | remove
 
   open-storage             connect this session to the storage with the saved login
                            and print where it is (JSON, administrator)
@@ -60,6 +68,8 @@ fn dispatch(a: &[String]) -> Result<()> {
         #[cfg(windows)]
         Some("install") => winsvc::install(),
         #[cfg(windows)]
+        Some("setup") => winsvc::setup(),
+        #[cfg(windows)]
         Some("uninstall") => winsvc::uninstall(),
         Some("import-laptopbackup") => {
             Engine::import_legacy(&Paths::system(), &legacy::dir())?;
@@ -80,6 +90,7 @@ fn dispatch(a: &[String]) -> Result<()> {
             _ => bail!("Usage: restore SNAPSHOT FOLDER TARGET"),
         },
         Some("configure") => configure(&a[1..]),
+        Some("route") => route(&a[1..]),
         Some("open-storage") => open_storage(),
         _ => {
             print!("{HELP}");
@@ -115,6 +126,22 @@ fn send(r: Request) -> Result<()> {
         Response::Error(e) => bail!("{e}"),
     }
     Ok(())
+}
+
+fn route(a: &[String]) -> Result<()> {
+    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+    match a[..] {
+        ["import", file] => {
+            let route = Route::read(file.as_ref())?;
+            send(Request::SetRoute { route: Some(Box::new(route)) })?;
+            println!("Loaded. Testing the connection...");
+            send(Request::TestRoute)?;
+            Ok(())
+        }
+        ["test"] => send(Request::TestRoute),
+        ["remove"] => send(Request::SetRoute { route: None }),
+        _ => bail!("Usage: route import FILE | test | remove"),
+    }
 }
 
 /// For restore-usb.ps1, which writes to the share but should not handle passwords.

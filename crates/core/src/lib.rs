@@ -11,6 +11,7 @@ pub mod platform;
 pub mod proto;
 pub mod restic;
 pub mod restore_kit;
+pub mod route;
 
 pub const SERVICE_NAME: &str = "rustbackup";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

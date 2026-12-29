@@ -35,6 +35,12 @@ use windows_sys::Win32::System::Power::*;
 use windows_sys::Win32::System::SystemServices::POWER_REQUEST_CONTEXT_VERSION;
 use windows_sys::Win32::System::Threading::*;
 
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtSuspendProcess(process: HANDLE) -> i32;
+    fn NtResumeProcess(process: HANDLE) -> i32;
+}
+
 pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -211,10 +217,66 @@ impl Group {
         (rc >= 0).then_some(v)
     }
 
+    fn each_process(&self, f: unsafe extern "system" fn(HANDLE) -> i32) -> bool {
+        #[repr(C)]
+        struct Ids {
+            assigned: u32,
+            listed: u32,
+            ids: [usize; 64],
+        }
+        // SAFETY: the buffer has the documented layout, and each handle is closed once
+        unsafe {
+            let mut l: Ids = zeroed();
+            let size = size_of::<Ids>() as u32;
+            let class = JobObjectBasicProcessIdList;
+            if QueryInformationJobObject(self.0 .0, class, &mut l as *mut _ as _, size, null_mut()) == 0 {
+                return false;
+            }
+            let mut all = l.listed > 0;
+            for id in &l.ids[..(l.listed as usize).min(l.ids.len())] {
+                let h = OpenProcess(PROCESS_SUSPEND_RESUME, 0, *id as u32);
+                if h.is_null() {
+                    all = false;
+                    continue;
+                }
+                let h = Handle(h);
+                all &= f(h.0) >= 0;
+            }
+            all
+        }
+    }
+
+    /// Freezes all processes of the group where they are.
+    pub fn suspend(&self) -> bool {
+        let ok = self.each_process(NtSuspendProcess);
+        if !ok {
+            self.resume();
+        }
+        ok
+    }
+    pub fn resume(&self) {
+        self.each_process(NtResumeProcess);
+    }
+
     pub fn kill(&self, _: &mut Child) {
         // SAFETY: owned job handle
         unsafe { TerminateJobObject(self.0 .0, 1) };
     }
+}
+
+/// See `smbios_uuid`.
+pub fn machine_id() -> Option<String> {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemFirmwareTable, RSMB};
+    // SAFETY: the first call asks for the size, the second one fills a buffer of that size
+    let data = unsafe {
+        let n = GetSystemFirmwareTable(RSMB, 0, null_mut(), 0);
+        let mut v = vec![0u8; n as usize];
+        let got = GetSystemFirmwareTable(RSMB, 0, v.as_mut_ptr() as _, n);
+        v.truncate(if got <= n { got as usize } else { 0 });
+        v
+    };
+    // A header of 8 bytes comes first
+    super::smbios_uuid(data.get(8..)?)
 }
 
 /// Keeps Windows from sleeping while it exists.
@@ -289,6 +351,12 @@ pub fn mac_of(host: &str) -> Option<String> {
     (rc == 0 && len == 6).then(|| mac[..6].iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join("-"))
 }
 
+/// Windows allows one user for each server, so the old login has to go before another one is used.
+pub fn disconnect_share(nas: &Nas) {
+    // SAFETY: valid string
+    unsafe { WNetCancelConnection2W(wide(&nas.root()).as_ptr(), 0, 1) };
+}
+
 pub fn connect_share(nas: &Nas, password: &str) -> Result<(), ShareError> {
     let root = wide(&nas.root());
     // Naming the server makes Windows treat the user as an account of the NAS
@@ -304,9 +372,13 @@ pub fn connect_share(nas: &Nas, password: &str) -> Result<(), ShareError> {
         }
     };
     let mut rc = connect();
-    if rc == ERROR_SESSION_CREDENTIAL_CONFLICT {
-        // SAFETY: valid string
-        unsafe { WNetCancelConnection2W(root.as_ptr(), 0, 1) };
+    for _ in 0..5 {
+        if rc != ERROR_SESSION_CREDENTIAL_CONFLICT {
+            break;
+        }
+        disconnect_share(nas);
+        // Windows may keep the old session for a moment
+        std::thread::sleep(std::time::Duration::from_secs(1));
         rc = connect();
     }
     if rc == 0 {
@@ -380,6 +452,7 @@ pub fn drives(sources: &[String]) -> Vec<Drive> {
             total,
             free,
             included,
+            backed_up: false,
         });
     }
     out

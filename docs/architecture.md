@@ -19,6 +19,10 @@
 
 ## Jobs
 
+In a new place nothing runs until the user starts the first backup (phase `ready`). Saving the
+settings only tries the storage and makes the folder on the NAS. With `automatic` off, a job runs
+only when the user starts it, and maintenance follows such a backup when it is due.
+
 `engine.rs` has one loop on one thread. Each turn it picks the first job that is due:
 files, then system image, then maintenance. Two jobs therefore never compete for the disk.
 
@@ -30,6 +34,20 @@ send them again. The engine records in `history.json` that a run is incomplete. 
 run first removes leftover locks, runs `restic repair index`, and then backs up as usual.
 Only the few packs that were being written at that moment (64 MB each) are sent again.
 `an_interrupted_backup_continues` in `crates/core/tests/e2e.rs` measures this.
+
+## Pause
+
+Pause freezes the processes of the job (`Group::suspend`), so it continues from the same point.
+restic treats this like a computer that slept and renews its lock. The job ends instead, and starts
+again later as described above, when the shadow copy is still being made, after 8 hours, or when the
+way to the NAS has changed at Resume. A job that ended early is listed in `history.json` as
+unfinished and runs again without waiting for its usual time.
+
+## Route from other networks
+
+`route.rs` holds an optional second way to the same repository, loaded from a JSON file and described
+in [remote-route.md](remote-route.md). `reach` in `engine.rs` decides before each job: local network,
+route, or wait.
 
 ## Rules that protect data
 
@@ -78,6 +96,13 @@ afterwards. Wi-Fi is not tested either.
   access list is what keeps other accounts out.
 - Passwords reach restic through its environment, never through its command line, and the
   service never sends them back to a client.
+- A stored encryption password is replaced only by one that opens the repository. A real change
+  adds the new key, tries it, stores the new password and removes the old key last, so one of
+  the two always works. It waits for running jobs. Meanwhile the new password is in a file in
+  the private folder, because restic reads a new password only from there or from a console.
+- When the panel has no administrator rights, it writes a change of the settings to a file in the
+  temporary folder of the user and starts an elevated copy of itself with it. The command line
+  would show the passwords to other programs. The file is deleted at once.
 - The pipe refuses remote clients. Signed-in users can see the status and start or pause
   backups. Changing settings, restoring and reading logs need an elevated client.
 - Clients check that the pipe belongs to the installed service before they send anything.

@@ -9,13 +9,14 @@ use crate::platform::{self, KeepAwake, ShareError, SystemMutex};
 use crate::proto::*;
 use crate::restic::{self, Outcome, Restic};
 use crate::restore_kit;
+use crate::route::Route;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Duration as Days, Local};
 use std::ffi::OsString;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_secs(30);
@@ -44,6 +45,8 @@ struct Shared {
     history: History,
     phase: Phase,
     job: Option<Job>,
+    /// How the running job reaches the repository.
+    access: Option<Access>,
     requested: Option<Work>,
     retry_after: Option<DateTime<Local>>,
     nas_online: Option<bool>,
@@ -55,17 +58,43 @@ pub struct Engine {
     shared: Mutex<Shared>,
     wake: Condvar,
     cancel: AtomicBool,
+    /// Freezes the running job.
+    hold: AtomicBool,
     stop: AtomicBool,
+    /// Held while a job is chosen and runs, and while the password of the repository changes.
+    working: Mutex<()>,
+}
+
+/// What a password finds in the place of the repository.
+#[derive(Clone, Copy, PartialEq)]
+enum Found {
+    Opens,
+    WrongPassword,
+    NoRepository,
+}
+
+/// Nothing was stored in this place yet, and the user decides when that begins.
+fn ready(h: &History) -> bool {
+    !h.started && h.files_ok.is_none() && h.unfinished.is_empty()
+}
+
+fn older(now: DateTime<Local>, t: Option<DateTime<Local>>, d: Days) -> bool {
+    t.is_none_or(|t| now - t >= d)
 }
 
 /// The first job that is due, in order of importance.
 fn due(now: DateTime<Local>, s: &Settings, h: &History) -> Option<JobKind> {
-    let older = |t: Option<DateTime<Local>>, d: Days| t.is_none_or(|t| now - t >= d);
-    if older(h.files_ok, Days::hours(s.interval_hours.into())) {
+    if ready(h) {
+        return None;
+    }
+    // Without automatic backups only what the user started goes on
+    let older = |t, d| s.automatic && older(now, t, d);
+    let cut = |k| h.unfinished.contains(&k);
+    if cut(JobKind::Files) || older(h.files_ok, Days::hours(s.interval_hours.into())) {
         Some(JobKind::Files)
-    } else if s.system_image && older(h.image_ok, Days::days(s.system_image_days.into())) {
+    } else if s.system_image && (cut(JobKind::Image) || older(h.image_ok, Days::days(s.system_image_days.into()))) {
         Some(JobKind::Image)
-    } else if older(h.maintenance_ok, Days::days(s.retention.every_days.into())) {
+    } else if cut(JobKind::Maintenance) || older(h.maintenance_ok, Days::days(s.retention.every_days.into())) {
         Some(JobKind::Maintenance)
     } else {
         None
@@ -73,7 +102,7 @@ fn due(now: DateTime<Local>, s: &Settings, h: &History) -> Option<JobKind> {
 }
 
 fn next_run(s: &Settings, h: &History) -> Option<DateTime<Local>> {
-    h.files_ok.map(|t| t + Days::hours(s.interval_hours.into()))
+    h.files_ok.filter(|_| s.automatic).map(|t| t + Days::hours(s.interval_hours.into()))
 }
 
 fn same_network(n: &crate::config::Nas) -> bool {
@@ -126,6 +155,17 @@ fn check_restore(r: &RestoreJob) -> Result<()> {
     Ok(())
 }
 
+fn check_password(p: &str) -> Result<()> {
+    if p.chars().count() < MIN_PASSWORD {
+        bail!("The encryption password needs at least {MIN_PASSWORD} characters.");
+    }
+    // restic drops them where it reads a password from a file, and nobody sees them on paper
+    if p.trim() != p || p.chars().any(char::is_control) {
+        bail!("The encryption password cannot start or end with a space.");
+    }
+    Ok(())
+}
+
 fn args(list: &[&str]) -> Vec<OsString> {
     list.iter().map(OsString::from).collect()
 }
@@ -169,6 +209,24 @@ fn dir_names(p: &Path) -> Result<Vec<String>> {
     Ok(v)
 }
 
+/// How the repository is reached right now.
+#[derive(Clone)]
+enum Access {
+    Direct,
+    Route(Box<Route>),
+    Offline,
+}
+
+/// The local network always comes first. A route is tried only when the NAS is not there.
+fn reach(c: &Config) -> Access {
+    match (&c.settings.nas, &c.route) {
+        (None, _) => Access::Direct,
+        (Some(n), _) if same_network(n) => Access::Direct,
+        (Some(_), Some(r)) if r.reachable() => Access::Route(Box::new(r.clone())),
+        _ => Access::Offline,
+    }
+}
+
 enum Failure {
     Login(String),
     Offline,
@@ -186,15 +244,21 @@ impl Engine {
     pub fn new(paths: Paths) -> Result<Arc<Self>> {
         platform::create_private_dir(&paths.data)?;
         let config = Config::load(&paths)?;
-        let history =
+        let mut history: History =
             std::fs::read(paths.history()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // Versions before 0.3.3 did not write down which job was cut off
+        if history.incomplete && history.unfinished.is_empty() {
+            history.unfinished.push(JobKind::Files);
+        }
         let shared = Shared { config, history, ..Default::default() };
         Ok(Arc::new(Self {
             paths,
             shared: Mutex::new(shared),
             wake: Condvar::new(),
             cancel: AtomicBool::new(false),
+            hold: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            working: Mutex::new(()),
         }))
     }
 
@@ -230,6 +294,7 @@ impl Engine {
 
     /// Picks and runs one job. Returns false when there was nothing to do.
     fn step(&self) -> bool {
+        let _working = self.working.lock().unwrap_or_else(|e| e.into_inner());
         let now = Local::now();
         let (config, work) = {
             let mut s = self.lock();
@@ -237,6 +302,7 @@ impl Engine {
                 s.phase = Phase::NeedsSetup;
                 return false;
             };
+            self.hold.store(false, Ordering::Relaxed);
             let waiting = s.retry_after.is_some_and(|t| now < t);
             let work = match s.requested.take() {
                 Some(w) => Some(w),
@@ -251,15 +317,29 @@ impl Engine {
                 None if waiting => None,
                 None => due(now, &config.settings, &s.history).map(Work::Scheduled),
             };
-            if work.is_none() && !matches!(s.phase, Phase::Paused | Phase::LoginFailed) && !waiting {
-                s.phase = Phase::Idle;
+            if work.is_none() && !s.history.paused && !s.history.login_failed && !waiting {
+                s.phase = if ready(&s.history) { Phase::Ready } else { Phase::Idle };
             }
             (config, work)
         };
+        let mut access = Access::Direct;
         if let Some(n) = &config.settings.nas {
-            let online = same_network(n);
-            self.lock().nas_online = Some(online);
-            if !online && work.is_some() {
+            // Without work there is no reason to look further than this network
+            access = if work.is_some() {
+                reach(&config)
+            } else if same_network(n) {
+                Access::Direct
+            } else {
+                Access::Offline
+            };
+            self.lock().nas_online = Some(matches!(access, Access::Direct));
+            let usable = match (&access, &work) {
+                (Access::Direct, _) => true,
+                (Access::Route(r), Some(Work::Scheduled(k))) => r.allows(*k),
+                (Access::Route(_), _) => true,
+                (Access::Offline, _) => false,
+            };
+            if !usable && work.is_some() {
                 self.lock().phase = Phase::WaitingForNas;
                 if matches!(work, Some(Work::Restore(_))) {
                     self.fail("The NAS is not on this network, so the restore did not start.".into());
@@ -274,7 +354,8 @@ impl Engine {
             Work::Scheduled(k) => *k,
             Work::Restore(_) => JobKind::Restore,
         };
-        let result = self.execute(&config, &work, kind);
+        self.lock().access = Some(access.clone());
+        let result = self.execute(&config, &access, &work, kind);
         let mut s = self.lock();
         s.job = None;
         s.phase = Phase::Idle;
@@ -282,7 +363,18 @@ impl Engine {
         drop(s);
         let text = match result {
             Ok(()) => {
-                self.update_history(|h| h.last_error = None);
+                self.update_history(|h| {
+                    h.last_error = None;
+                    h.unfinished.retain(|k| *k != kind);
+                    if kind == JobKind::Files {
+                        h.sources = Some(config.settings.sources.clone());
+                        // Old backups are removed and checked also when nothing runs by itself
+                        let every = Days::days(config.settings.retention.every_days.into());
+                        if !config.settings.automatic && older(Local::now(), h.maintenance_ok, every) {
+                            h.unfinished.push(JobKind::Maintenance);
+                        }
+                    }
+                });
                 return true;
             }
             Err(Failure::Cancelled) => return true,
@@ -313,38 +405,45 @@ impl Engine {
         self.update_history(|h| h.last_error = Some(text));
     }
 
-    fn restic(&self, config: &Config) -> Result<Restic> {
+    fn restic(&self, config: &Config, access: &Access) -> Result<Restic> {
         let exe = self.paths.restic();
         if !exe.is_file() {
             bail!("restic was not found at {}.", exe.display());
         }
+        let (repository, options) = match access {
+            Access::Route(r) => (r.repository_url(&config.settings), r.restic_options()),
+            _ => (config.settings.repository_url(), vec![]),
+        };
         Ok(Restic {
             exe,
-            repository: config.settings.repository_url(),
+            repository,
+            options,
+            remote: matches!(access, Access::Route(_)),
             password: config.repository_password_plain()?,
             cache: self.paths.cache(),
         })
     }
 
-    fn connect(&self, config: &Config) -> Result<(), Failure> {
-        let Some(n) = &config.settings.nas else { return Ok(()) };
+    fn connect(&self, config: &Config, access: &Access) -> Result<(), Failure> {
+        let nas = match access {
+            Access::Direct => config.settings.nas.clone(),
+            Access::Route(r) => r.share(&config.settings),
+            Access::Offline => return Err(Failure::Offline),
+        };
+        let Some(n) = &nas else { return Ok(()) };
         platform::connect_share(n, &config.nas_password_plain()?).map_err(|e| match e {
             ShareError::Login(t) => Failure::Login(t),
-            ShareError::Other(_) if !same_network(n) => Failure::Offline,
+            ShareError::Other(_) if matches!(access, Access::Direct) && !same_network(n) => Failure::Offline,
             ShareError::Other(t) => Failure::Other(anyhow!(t)),
         })
     }
 
-    fn refresh_space(&self, config: &Config) {
-        let place = match &config.settings.nas {
-            Some(n) => n.root(),
-            None => config.settings.repository.clone(),
-        };
-        let v = platform::space(&place);
+    fn refresh_space(&self, r: &Restic) {
+        let v = platform::space(&r.repository);
         self.lock().space = v;
     }
 
-    fn execute(&self, config: &Config, work: &Work, kind: JobKind) -> Result<(), Failure> {
+    fn execute(&self, config: &Config, access: &Access, work: &Work, kind: JobKind) -> Result<(), Failure> {
         // The old program may still be writing to the same repository
         let mut old = Vec::new();
         if cfg!(windows) && legacy::dir().is_dir() {
@@ -364,16 +463,25 @@ impl Engine {
             }
         }
 
+        if kind != JobKind::Restore {
+            self.update_history(|h| {
+                if !h.unfinished.contains(&kind) {
+                    h.unfinished.push(kind);
+                }
+            });
+        }
         self.lock().phase = Phase::Running;
         self.lock().job = Some(Job { kind, started: Local::now(), progress: Progress::default() });
-        let _awake = if config.settings.keep_awake { KeepAwake::new() } else { None };
-        self.connect(config)?;
-        self.refresh_space(config);
-        let restic = self.restic(config)?;
+        self.connect(config, access)?;
+        if let Access::Route(r) = access {
+            logs::write(&self.paths.logs(), kind, &format!("The NAS is not on this network. Using {}.", r.name));
+        }
+        let restic = self.restic(config, access)?;
         self.open_repository(&restic, kind)?;
-        if kind != JobKind::Restore {
-            let name = std::env::var("COMPUTERNAME").unwrap_or_default();
-            if let Err(e) = restore_kit::announce(&config.settings, &name) {
+        self.refresh_space(&restic);
+        if matches!(access, Access::Direct) && kind != JobKind::Restore {
+            let (name, id) = (restore_kit::computer_name(), platform::machine_id());
+            if let Err(e) = restore_kit::announce(&config.settings, &name, id.as_deref()) {
                 logs::write(&self.paths.logs(), kind, &format!("The note for the restore USB was not saved: {e:#}"));
             }
         }
@@ -396,7 +504,7 @@ impl Engine {
             restic::EXIT_NO_REPOSITORY => {}
             _ => return Err(anyhow!(restic::explain(code, &err)).into()),
         }
-        if kind != JobKind::Files || self.lock().history.files_ok.is_some() {
+        if kind != JobKind::Files || r.remote || self.lock().history.files_ok.is_some() {
             // Creating an empty one here would hide that the backups are gone
             return Err(anyhow!("The repository {} is missing.", r.repository).into());
         }
@@ -427,18 +535,46 @@ impl Engine {
         Ok(())
     }
 
+    /// Lets a held job go on, or ends it when the way to the NAS has changed meanwhile.
+    /// Then it starts again over the new one.
+    fn resume(&self) {
+        let (config, access) = {
+            let s = self.lock();
+            if !s.job.as_ref().is_some_and(|j| j.progress.held) {
+                self.hold.store(false, Ordering::Relaxed);
+                return;
+            }
+            (s.config.clone(), s.access.clone())
+        };
+        let same = match (config.map(|c| reach(&c)), access) {
+            (Some(Access::Direct), Some(Access::Direct)) => true,
+            (Some(Access::Route(a)), Some(Access::Route(b))) => a == b,
+            _ => false,
+        };
+        if same {
+            self.hold.store(false, Ordering::Relaxed);
+        } else {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn supervise(&self, r: &Restic, kind: JobKind, a: &[OsString]) -> Result<Outcome, Failure> {
-        let place = self.lock().config.clone();
         let mut last_space = Instant::now();
-        let o = r.run(kind, a, &self.paths.logs(), &self.cancel, |p| {
+        let keep_awake = self.lock().config.as_ref().is_some_and(|c| c.settings.keep_awake);
+        let mut awake = keep_awake.then(KeepAwake::new).flatten();
+        let o = r.run(kind, a, &self.paths.logs(), &self.cancel, &self.hold, |p| {
+            // A paused job must not keep the computer awake
+            if p.held {
+                awake = None;
+            } else if keep_awake && awake.is_none() {
+                awake = KeepAwake::new();
+            }
             if let Some(j) = &mut self.lock().job {
                 j.progress = p.clone();
             }
             if last_space.elapsed() > Duration::from_secs(60) {
                 last_space = Instant::now();
-                if let Some(c) = &place {
-                    self.refresh_space(c);
-                }
+                self.refresh_space(r);
             }
         })?;
         if o.cancelled {
@@ -585,15 +721,17 @@ impl Engine {
         let settings = s.config.as_ref().map(|c| &c.settings);
         Status {
             version: crate::VERSION.into(),
-            phase: s.phase,
+            phase: if s.job.as_ref().is_some_and(|j| j.progress.held) { Phase::Paused } else { s.phase },
             job: s.job.clone(),
             history: s.history.clone(),
             next_run: settings.and_then(|c| next_run(c, &s.history)),
             nas_online: s.nas_online,
+            route: s.config.as_ref().and_then(|c| c.route.as_ref()).map(|r| r.name.clone()),
             storage_free: s.space.map(|v| v.0),
             storage_total: s.space.map(|v| v.1),
             on_ac_power: platform::on_ac_power(),
             keep_display_on: settings.is_some_and(|c| c.keep_display_on),
+            password_set: s.config.as_ref().is_some_and(|c| !c.repository_password.is_empty()),
         }
     }
 
@@ -606,26 +744,45 @@ impl Engine {
             Request::Status => Response::Status(Box::new(self.status())),
             Request::Settings => Response::Settings(self.lock().config.as_ref().map(|c| Box::new(c.settings.clone()))),
             Request::Drives => {
-                let sources = self.lock().config.as_ref().map(|c| c.settings.sources.clone()).unwrap_or_default();
-                Response::Drives(platform::drives(&sources))
+                let (sources, stored) = {
+                    let s = self.lock();
+                    let sources = s.config.as_ref().map(|c| c.settings.sources.clone()).unwrap_or_default();
+                    let stored = s.history.files_ok.map(|_| s.history.sources.clone().unwrap_or(sources.clone()));
+                    (sources, stored.unwrap_or_default())
+                };
+                let mut drives = platform::drives(&sources);
+                for (d, old) in drives.iter_mut().zip(platform::drives(&stored)) {
+                    d.backed_up = d.root == old.root && old.included;
+                }
+                Response::Drives(drives)
             }
             Request::Log { kind, lines } => Response::Log(logs::tail(&self.paths.logs(), kind, lines.min(5000))),
             Request::Snapshots => {
                 let config = self.lock().config.clone().context("Not configured yet.")?;
-                match self.connect(&config) {
+                let access = reach(&config);
+                match self.connect(&config, &access) {
                     Ok(()) => {}
                     Err(Failure::Login(t)) => bail!("{t}"),
                     Err(Failure::Other(e)) => return Err(e),
                     Err(_) => bail!("The NAS is not on this network."),
                 }
-                Response::Snapshots(self.restic(&config)?.snapshots()?)
+                Response::Snapshots(self.restic(&config, &access)?.snapshots()?)
             }
             Request::BackupNow { kind } => {
                 if kind == JobKind::Restore {
                     bail!("A restore needs a backup and a folder.");
                 }
+                if kind != JobKind::Files && ready(&self.lock().history) {
+                    bail!("Start with a backup of the files.");
+                }
                 self.request(Work::Scheduled(kind))?;
-                self.update_history(|h| h.paused = false);
+                self.update_history(|h| {
+                    h.paused = false;
+                    // It is remembered until it is done, also when the NAS is away now
+                    if !h.unfinished.contains(&kind) {
+                        h.unfinished.push(kind);
+                    }
+                });
                 Response::Ok
             }
             Request::Restore { snapshot, folder, target } => {
@@ -635,12 +792,15 @@ impl Engine {
                 Response::Ok
             }
             Request::Pause => {
-                self.update_history(|h| h.paused = true);
-                self.cancel.store(true, Ordering::Relaxed);
+                self.update_history(|h| {
+                    h.paused = true;
+                    self.hold.store(true, Ordering::Relaxed);
+                });
                 self.nudge();
                 Response::Ok
             }
             Request::Resume => {
+                self.resume();
                 self.update_history(|h| h.paused = false);
                 self.lock().retry_after = None;
                 self.nudge();
@@ -648,6 +808,18 @@ impl Engine {
             }
             Request::Configure { settings, nas_password, repository_password } => {
                 self.configure(settings, nas_password, repository_password)?;
+                Response::Ok
+            }
+            Request::ChangePassword { new } => {
+                self.change_password(&new)?;
+                Response::Ok
+            }
+            Request::SetRoute { route } => {
+                self.set_route(route.map(|r| *r))?;
+                Response::Ok
+            }
+            Request::TestRoute => {
+                self.test_route()?;
                 Response::Ok
             }
         })
@@ -675,17 +847,42 @@ impl Engine {
         Ok(())
     }
 
-    pub fn configure(&self, settings: Settings, nas: Option<String>, repo: Option<String>) -> Result<()> {
+    /// Without a folder inside the share, this computer gets one of its own.
+    fn own_folder(&self, c: &Config, s: &Settings) -> Result<String> {
+        let nas = s.nas.as_ref().context("The repository is empty.")?;
+        if let Some(old) = &c.settings.nas {
+            if old.root().eq_ignore_ascii_case(&nas.root()) && !c.settings.repository.is_empty() {
+                return Ok(c.settings.repository.clone());
+            }
+        }
+        if !same_network(nas) {
+            bail!("The NAS is not on this network. It is needed now to make a folder for this computer.");
+        }
+        platform::connect_share(nas, &c.nas_password_plain()?)?;
+        let (root, name, id) = (nas.root(), restore_kit::computer_name(), platform::machine_id());
+        let folder = restore_kit::choose_folder(root.as_ref(), &name, id.as_deref())?;
+        restore_kit::note(root.as_ref(), &folder, &name, id.as_deref()).context("Writing to the share")?;
+        Ok(folder)
+    }
+
+    pub fn configure(&self, mut settings: Settings, nas: Option<String>, repo: Option<String>) -> Result<()> {
+        let automatic = settings.nas.is_some() && settings.repository.trim().is_empty();
+        if automatic {
+            // Checked now and chosen below, once the passwords are known
+            settings.repository = "-".into();
+        }
         settings.validate()?;
         let mut c = self.lock().config.clone().unwrap_or_default();
+        let new_login = nas.is_some() || self.lock().history.login_failed;
         if let Some(p) = nas {
             c.set_nas_password(&p)?;
         }
-        if let Some(p) = repo {
-            if p.chars().count() < MIN_PASSWORD {
-                bail!("The encryption password needs at least {MIN_PASSWORD} characters.");
-            }
-            c.set_repository_password(&p)?;
+        let had_password = !c.repository_password.is_empty();
+        // A stored password that cannot be decrypted has to be typed again
+        let new_password = repo.as_ref().is_some_and(|p| c.repository_password_plain().ok().as_ref() != Some(p));
+        if let Some(p) = &repo {
+            check_password(p)?;
+            c.set_repository_password(p)?;
         }
         if c.repository_password.is_empty() {
             bail!("The encryption password is missing.");
@@ -693,8 +890,24 @@ impl Engine {
         if settings.nas.is_some() && c.nas_password.is_empty() {
             bail!("The NAS password is missing.");
         }
+        // The connection is tried whenever it may have changed
+        let new_nas = settings.nas.is_some() && (new_login || c.settings.nas != settings.nas);
+        if let Some(old) = c.settings.nas.as_ref().filter(|_| new_nas && self.lock().job.is_none()) {
+            platform::disconnect_share(old);
+        }
+        if automatic {
+            settings.repository = self.own_folder(&c, &settings)?;
+        }
         let moved = !c.settings.repository.is_empty() && c.settings.repository_url() != settings.repository_url();
+        let mut holds_backups = false;
         c.settings = settings;
+        if moved {
+            // It was loaded for the previous NAS
+            c.route = None;
+        }
+        if new_password || moved || new_nas {
+            holds_backups = self.check_repository(&c, had_password && !moved)?;
+        }
         c.save(&self.paths)?;
         self.lock().config = Some(c);
         self.lock().retry_after = None;
@@ -703,10 +916,190 @@ impl Engine {
             h.last_error = None;
             if moved {
                 // Another repository starts its own history
-                *h = History { paused: h.paused, ..Default::default() };
+                // Only the address of the same backups may be new: then they go on by themselves
+                let started = holds_backups && !ready(h);
+                *h = History { paused: h.paused, started, ..Default::default() };
             }
         });
         self.nudge();
+        Ok(())
+    }
+
+    /// Tries the password of `c` on its repository, wherever that is reachable now.
+    fn probe(&self, c: &Config) -> Result<(Found, Restic)> {
+        let access = reach(c);
+        match self.connect(c, &access) {
+            Ok(()) => {}
+            Err(Failure::Login(t)) => bail!("{t}"),
+            Err(Failure::Other(e)) => return Err(e),
+            Err(_) => bail!("The NAS is not on this network."),
+        }
+        let r = self.restic(c, &access)?;
+        let (code, _, err) = r.output(&["cat", "config", "--no-lock"])?;
+        let found = match code {
+            0 => Found::Opens,
+            restic::EXIT_WRONG_PASSWORD => Found::WrongPassword,
+            restic::EXIT_NO_REPOSITORY => Found::NoRepository,
+            _ => bail!("{}", restic::explain(code, &err)),
+        };
+        Ok((found, r))
+    }
+
+    /// Tries the storage and the password before they are saved, and makes the folder on the
+    /// NAS. Returns whether there are backups. `replaces`: the password takes the place of a
+    /// stored one, which would be lost.
+    fn check_repository(&self, c: &Config, replaces: bool) -> Result<bool> {
+        let (found, r) = match self.probe(c) {
+            Ok(p) => p,
+            Err(e) if replaces || c.settings.nas.is_some() => {
+                return Err(e.context("Nothing was saved, because the storage could not be tried"));
+            }
+            // For example a USB disk that is not connected. The first backup tries it again
+            Err(_) => return Ok(false),
+        };
+        match found {
+            Found::Opens => {}
+            Found::WrongPassword => bail!("There are backups in this place already, and this encryption password does not open them. Nothing was saved."),
+            Found::NoRepository if replaces && self.lock().history.files_ok.is_some() => {
+                bail!("The repository {} is missing. Nothing was saved.", r.repository)
+            }
+            Found::NoRepository if c.settings.nas.is_some() && !r.remote => {
+                std::fs::create_dir_all(&r.repository)
+                    .with_context(|| format!("Nothing was saved. Making the folder {}", r.repository))?;
+            }
+            Found::NoRepository => {}
+        }
+        self.refresh_space(&r);
+        Ok(found == Found::Opens)
+    }
+
+    /// Gives the repository a new password. The old one is removed last, so whatever goes
+    /// wrong in between, the stored password opens the backups.
+    fn change_password(&self, new: &str) -> Result<()> {
+        check_password(new)?;
+        let until = Instant::now() + Duration::from_secs(20);
+        let _working = loop {
+            if self.lock().job.is_some() {
+                bail!("A job is running or paused. Let it finish before you change the encryption password.");
+            }
+            match self.working.try_lock() {
+                Ok(g) => break g,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(_) => bail!("rustbackup is busy. Try again in a minute."),
+            }
+        };
+        let old = self.lock().config.clone().context("Not configured yet.")?;
+        if old.repository_password_plain().is_ok_and(|p| p == new) {
+            bail!("This is the current encryption password.");
+        }
+        let mut c = old.clone();
+        c.set_repository_password(new)?;
+        let (found, with_new) = self.probe(&c).context("Nothing was changed")?;
+        let mut old_key = None;
+        match found {
+            // The stored one was wrong or older
+            Found::Opens => {}
+            Found::NoRepository if self.lock().history.files_ok.is_none() => {}
+            Found::NoRepository => bail!("The repository {} is missing. Nothing was changed.", with_new.repository),
+            Found::WrongPassword => {
+                let (found, with_old) = self.probe(&old).context("Nothing was changed")?;
+                if found != Found::Opens {
+                    bail!("The backups open neither with the stored encryption password nor with this one. Nothing was changed.");
+                }
+                old_key = Some(with_old.current_key()?);
+                let file = self.paths.data.join("new-password.txt");
+                write_atomic(&file, new.as_bytes()).context("Nothing was changed")?;
+                let added = with_old.output(&["key", "add", "--new-password-file", &file.to_string_lossy()]);
+                let removed = std::fs::remove_file(&file);
+                let (code, _, err) = added?;
+                if code != 0 {
+                    bail!("Nothing was changed. {}", restic::explain(code, &err));
+                }
+                removed.context("Removing the temporary password file")?;
+                if self.probe(&c)?.0 != Found::Opens {
+                    bail!("The new encryption password did not open the backups. The old one stays in use.");
+                }
+            }
+        }
+        c.save(&self.paths)?;
+        {
+            let mut s = self.lock();
+            s.config = Some(c);
+            s.retry_after = None;
+        }
+        self.update_history(|h| h.last_error = None);
+        let log = |t: &str| logs::write(&self.paths.logs(), JobKind::Files, t);
+        log("The encryption password was changed.");
+        if let Some(key) = old_key {
+            // Removes only locks of programs that no longer run
+            let _ = with_new.output(&["unlock"]);
+            let why = match with_new.output(&["key", "remove", &key]) {
+                Ok((0, ..)) => None,
+                Ok((code, _, err)) => Some(restic::explain(code, &err)),
+                Err(e) => Some(format!("{e:#}")),
+            };
+            if let Some(why) = why {
+                log(&format!("WARNING: the old encryption password still opens the backups too. {why}"));
+            }
+        }
+        self.nudge();
+        Ok(())
+    }
+
+    fn set_route(&self, route: Option<Route>) -> Result<()> {
+        let mut c = self.lock().config.clone().context("Not configured yet.")?;
+        if self.lock().job.is_some() {
+            bail!("A job is running. Wait for it or pause it first.");
+        }
+        match route {
+            Some(r) => {
+                r.validate()?;
+                if c.settings.nas.is_none() {
+                    bail!("A route needs a NAS in the settings.");
+                }
+                c.route = Some(r);
+            }
+            None => c.route = None,
+        }
+        c.save(&self.paths)?;
+        let mut s = self.lock();
+        s.config = Some(c);
+        s.retry_after = None;
+        drop(s);
+        self.nudge();
+        Ok(())
+    }
+
+    /// Proves that the route opens the repository of the settings and not another one.
+    fn test_route(&self) -> Result<()> {
+        let config = self.lock().config.clone().context("Not configured yet.")?;
+        let route = Box::new(config.route.clone().context("No route is loaded.")?);
+        let id = |a: &Access| -> Result<String> {
+            let (code, out, err) = self.restic(&config, a)?.output(&["cat", "config", "--no-lock"])?;
+            if code != 0 {
+                bail!("{}", restic::explain(code, &err));
+            }
+            let v: serde_json::Value = serde_json::from_slice(&out)?;
+            Ok(v["id"].as_str().context("The repository has no id.")?.into())
+        };
+        match self.connect(&config, &Access::Route(route.clone())) {
+            Err(Failure::Login(t)) => bail!("{t}"),
+            Err(Failure::Other(e)) => return Err(e),
+            _ => {}
+        }
+        let far = id(&Access::Route(route.clone())).with_context(|| format!("Through {}", route.name))?;
+        // Away from home the encryption password alone has to match
+        if config.settings.nas.as_ref().is_some_and(same_network) {
+            if self.connect(&config, &Access::Direct).is_err() {
+                bail!("The NAS did not accept the local connection, so the two could not be compared.");
+            }
+            if id(&Access::Direct)? != far {
+                bail!("{} leads to a different repository. Correct the address in the file.", route.name);
+            }
+        }
         Ok(())
     }
 
@@ -718,6 +1111,9 @@ impl Engine {
         let c = legacy::import(dir)?;
         c.settings.validate()?;
         c.repository_password_plain()?;
+        // It has been making backups, so they go on
+        let h = History { started: true, ..Default::default() };
+        write_atomic(&paths.history(), &serde_json::to_vec_pretty(&h)?)?;
         c.save(paths)
     }
 }
@@ -733,8 +1129,9 @@ mod tests {
     #[test]
     fn files_come_first_then_image_then_maintenance() {
         let s = Settings { system_image: true, ..Default::default() };
-        let mut h = History::default();
         let now = Local::now();
+        assert_eq!(due(now, &s, &History::default()), None, "the user starts the first one");
+        let mut h = History { started: true, ..Default::default() };
         assert_eq!(due(now, &s, &h), Some(JobKind::Files));
         h.files_ok = at(1);
         assert_eq!(due(now, &s, &h), Some(JobKind::Image));
@@ -746,6 +1143,15 @@ mod tests {
         assert_eq!(due(now, &s, &h), Some(JobKind::Files));
         let no_image = Settings { system_image: false, ..Default::default() };
         assert_eq!(due(now, &no_image, &History { files_ok: at(1), ..Default::default() }), Some(JobKind::Maintenance));
+    }
+
+    #[test]
+    fn without_automatic_backups_only_started_ones_go_on() {
+        let s = Settings { automatic: false, system_image: true, ..Default::default() };
+        let mut h = History { files_ok: at(1000), ..Default::default() };
+        assert_eq!((due(Local::now(), &s, &h), next_run(&s, &h)), (None, None));
+        h.unfinished.push(JobKind::Maintenance);
+        assert_eq!(due(Local::now(), &s, &h), Some(JobKind::Maintenance));
     }
 
     #[test]

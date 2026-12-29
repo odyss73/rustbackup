@@ -1,7 +1,7 @@
 //! Configuration of the service. Secrets are stored encrypted with DPAPI (machine
 //! scope) in a folder that only administrators can read, and never leave the service.
 
-use crate::{paths::Paths, platform};
+use crate::{paths::Paths, platform, route::Route};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -49,6 +49,8 @@ pub struct Settings {
     pub nas: Option<Nas>,
     pub sources: Vec<String>,
     pub excludes: Vec<String>,
+    /// Backups run by themselves once the user has started the first one.
+    pub automatic: bool,
     pub interval_hours: u32,
     pub system_image: bool,
     pub system_image_days: u32,
@@ -67,6 +69,7 @@ impl Default for Settings {
             nas: None,
             sources: if cfg!(windows) { vec![r"C:\".into()] } else { vec![] },
             excludes: default_excludes(),
+            automatic: true,
             interval_hours: 20,
             system_image: false,
             system_image_days: 7,
@@ -125,6 +128,9 @@ pub struct Config {
     pub settings: Settings,
     pub nas_password: String,
     pub repository_password: String,
+    /// Not part of the settings that clients see.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<Route>,
 }
 
 impl Config {
