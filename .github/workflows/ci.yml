@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, usb-in-panel]
+    branches: [main]
     tags: ["v*"]
   pull_request:
 
