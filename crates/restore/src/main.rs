@@ -515,9 +515,23 @@ impl App {
         let target = root(windows);
         let args = plan::files_args(&u.files, &target);
         let logs = target.join(LOGS);
-        // Links in the files point to C:. Where that is missing, restic cannot tell a link to a
-        // folder from one to a file, and makes the wrong kind
-        let _c = if self.pe { os::alias('C', windows) } else { None };
+        // Links in the files point to C:, and here that is no drive or the USB stick. restic could
+        // not tell a link to a folder from one to a file then, and would make the wrong kind
+        let mut restic = restic.clone();
+        let mut letters = Vec::new();
+        if self.pe {
+            // The backups themselves can be on the drive that has the letter now
+            if restic.repository.get(..2).is_some_and(|d| d.eq_ignore_ascii_case("C:")) && windows != 'C' {
+                let used = os::letters_in_use();
+                if let Some(l) = ('F'..='W').rev().find(|l| !used.contains(l)) {
+                    if let Some(a) = os::alias(l, 'C') {
+                        letters.push(a);
+                        restic.repository.replace_range(..1, &l.to_string());
+                    }
+                }
+            }
+            letters.extend(os::alias('C', windows));
+        }
         loop {
             let _ = std::fs::remove_file(logs.join(NOT_RESTORED));
             println!("\nRestoring the files. After an interruption, start from the USB stick again to continue.");
