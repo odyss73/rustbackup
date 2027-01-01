@@ -10,22 +10,25 @@ mod ui;
 use anyhow::{anyhow, bail, Context, Result};
 use os::Disk;
 use plan::{Repository, StickConfig, Unfinished, UNFINISHED};
-use rustbackup_core::config::Nas;
+use rustbackup_core::config::{Nas, Protocol};
 use rustbackup_core::engine::{TAG_FILES, TAG_IMAGE};
 use rustbackup_core::platform::{self, ShareError};
 use rustbackup_core::proto::{JobKind, Progress, Snapshot};
+use rustbackup_core::remote::Remote;
 use rustbackup_core::restic::Restic;
+use rustbackup_core::restore_kit::Storage;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const MARK: &str = "rustbackup-usb.tag";
 const CACHE: &str = "rustbackup-cache";
 const LOGS: &str = "rustbackup-restore-logs";
+const NOT_RESTORED: &str = "not-restored.txt";
 
 fn main() {
     os::use_utf8();
@@ -99,16 +102,16 @@ impl App {
         let unfinished = self.find_unfinished()?;
         let store = self.storage()?;
         if let Some((letter, u)) = unfinished {
-            let repo = Repository { root: store.clone(), folder: u.repository.clone(), name: u.computer.clone() };
-            let mut opened = self.open(&repo)?;
+            let repo = Repository { folder: u.repository.clone(), name: u.computer.clone() };
+            let mut opened = self.open(&store, &repo)?;
             opened.restic.cache = root(letter).join(CACHE);
-            self.files(&opened.restic, &u, letter)?;
+            self.files(&store, &opened.restic, &u, letter)?;
             finished(&[]);
             return Ok(());
         }
 
         let repo = self.pick_computer(&store)?;
-        let opened = self.open(&repo)?;
+        let opened = self.open(&store, &repo)?;
         let image = pick_backup("Windows and programs", &plan::tagged(&opened.snapshots, TAG_IMAGE))?;
         let Some(image) = image else {
             bail!(
@@ -169,10 +172,14 @@ impl App {
         std::fs::write(root(windows).join(UNFINISHED), serde_json::to_vec_pretty(&u)?)?;
         let mut restic = opened.restic;
         restic.cache = root(windows).join(CACHE);
-        self.files(&restic, &u, windows)?;
+        self.files(&store, &restic, &u, windows)?;
         let other: Vec<_> = plan::letters(&files).into_iter().filter(|c| *c != 'C').collect();
         finished(&other);
         Ok(())
+    }
+
+    fn tool(&self, name: &str) -> PathBuf {
+        self.here.join(if cfg!(windows) { format!("{name}.exe") } else { name.into() })
     }
 
     // ---------- finding the backups ----------
@@ -198,15 +205,16 @@ impl App {
     }
 
     /// The share or drive that holds the repositories of all computers.
-    fn storage(&self) -> Result<PathBuf> {
+    fn storage(&self) -> Result<Storage> {
         ui::title("Where the backups are");
         let Some(mut nas) = self.stick_config().nas else { return self.local_storage() };
         loop {
-            println!("NAS: {}   share: {}   user: {}", nas.host, nas.share, nas.user);
-            if !reachable(&nas.host) {
+            let p = nas.protocol;
+            println!("NAS: {} ({})   folder: {}   user: {}", nas.host, p.name(), nas.share, nas.user);
+            if !ui::busy("Looking for the NAS", || reachable(&nas)) {
                 self.load_network_drivers();
             }
-            while !reachable(&nas.host) {
+            while !ui::busy("Looking for the NAS", || reachable(&nas)) {
                 println!("\nThe NAS does not answer. Is the network cable connected?");
                 let a = ui::ask("Enter = try again, W = Wi-Fi, A = other NAS address, D = a connected drive")?;
                 match a.to_ascii_lowercase().as_str() {
@@ -225,46 +233,86 @@ impl App {
                 }
             }
             println!("The NAS answers.");
-            if let Some(p) = login(&mut nas)? {
+            if let Some(p) = self.login(&mut nas)? {
                 return Ok(p);
             }
         }
     }
 
+    /// `None` asks for the address again. Three wrong passwords in a row could make a NAS
+    /// block this PC, so the user decides about each further try.
+    fn login(&self, nas: &mut Nas) -> Result<Option<Storage>> {
+        let mut show = false;
+        loop {
+            let password = ui::ask_hidden(&format!("Password of NAS user {}", nas.user), show)?;
+            let tried = if nas.protocol.is_folder() {
+                platform::connect_share(nas, &password).map(|()| Storage::Folder(nas.root().into()))
+            } else {
+                if nas.protocol == Protocol::Sftp && nas.host_key.is_none() {
+                    nas.host_key = Some(rustbackup_core::remote::host_key(&nas.host, nas.port())?);
+                }
+                let r = Remote::new(self.tool("rclone"), nas, &password, &std::env::temp_dir())?;
+                r.check().map(|()| Storage::Remote(r))
+            };
+            match tried {
+                Ok(s) => return Ok(Some(s)),
+                Err(ShareError::Login(e)) => {
+                    println!("{e}");
+                    println!("Many wrong passwords can make the NAS block this PC for a while.");
+                    let user = ui::ask(&format!("NAS user (Enter = {})", nas.user))?;
+                    if !user.is_empty() {
+                        nas.user = user;
+                    }
+                    println!("The keyboard may use another language here than in Windows.");
+                    show = ui::yes("Show the password while you type?", true)?;
+                }
+                Err(ShareError::Other(e)) => {
+                    println!("{e}");
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
     /// After a cut connection Windows usually reconnects by itself; this only waits for it.
-    fn storage_again(&self, store: &Path) -> Result<()> {
+    fn storage_again(&self, store: &Storage) -> Result<()> {
         for _ in 0..12 {
-            if std::fs::read_dir(store).is_ok() {
+            let answers = match store {
+                Storage::Folder(p) => std::fs::read_dir(p).is_ok(),
+                Storage::Remote(r) => r.check().is_ok(),
+            };
+            if answers {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_secs(5));
         }
-        bail!("{} still does not answer.", store.display())
+        bail!("The storage still does not answer.")
     }
 
-    fn local_storage(&self) -> Result<PathBuf> {
+    fn local_storage(&self) -> Result<Storage> {
+        let drive = |l| Storage::Folder(root(l));
         let found: Vec<_> =
-            os::letters_in_use().into_iter().filter(|l| !plan::find_repositories(&root(*l)).is_empty()).collect();
+            os::letters_in_use().into_iter().filter(|l| !plan::find_repositories(&drive(*l)).is_empty()).collect();
         match found[..] {
             [] => bail!("No backup was found on the connected drives."),
             [one] => {
                 println!("Backups found on drive {one}:");
-                Ok(root(one))
+                Ok(drive(one))
             }
             _ => {
                 for (i, l) in found.iter().enumerate() {
                     println!("  {}. drive {l}:", i + 1);
                 }
-                Ok(root(found[ui::choose("Which drive holds the backups?", found.len(), None)?]))
+                Ok(drive(found[ui::choose("Which drive holds the backups?", found.len(), None)?]))
             }
         }
     }
 
-    fn pick_computer(&self, store: &Path) -> Result<Repository> {
+    fn pick_computer(&self, store: &Storage) -> Result<Repository> {
         ui::title("Which computer do you want to restore?");
         let mut list = plan::find_repositories(store);
         if list.is_empty() {
-            bail!("No backups were found in {}.", store.display());
+            bail!("No backups were found there.");
         }
         for (i, r) in list.iter().enumerate() {
             println!("  {}. {}", i + 1, r.name);
@@ -273,8 +321,7 @@ impl App {
         Ok(list.swap_remove(ui::choose("Computer", n, (n == 1).then_some(1))?))
     }
 
-    fn open(&self, repo: &Repository) -> Result<Opened> {
-        let exe = |n: &str| self.here.join(if cfg!(windows) { format!("{n}.exe") } else { n.into() });
+    fn open(&self, store: &Storage, repo: &Repository) -> Result<Opened> {
         let mut show = false;
         loop {
             let password = ui::ask_hidden(&format!("\nEncryption password of {}", repo.name), show)?;
@@ -282,15 +329,15 @@ impl App {
                 bail!("No password was given.");
             }
             let restic = Restic {
-                exe: exe("restic"),
-                repository: repo.path().to_string_lossy().into_owned(),
+                exe: self.tool("restic"),
+                repository: store.repository(&repo.folder),
+                rclone: store.remote().cloned(),
                 password,
                 cache: std::env::temp_dir().join(CACHE),
                 options: vec![],
                 remote: false,
             };
-            println!("Reading the list of backups ...");
-            match restic.snapshots() {
+            match ui::busy("Reading the list of backups", || restic.snapshots()) {
                 Ok(snapshots) => return Ok(Opened { restic, snapshots }),
                 Err(e) => println!("{e:#}"),
             }
@@ -341,8 +388,12 @@ impl App {
     }
 
     /// Drivers matter only when Windows moves to other hardware than it was saved on.
-    fn pick_drivers(&self, store: &Path) -> Result<Option<plan::DriverSet>> {
-        let mut sets = plan::driver_sets(store);
+    /// Those on the stick are used where Windows cannot read the storage as a folder.
+    fn pick_drivers(&self, store: &Storage) -> Result<Option<plan::DriverSet>> {
+        let mut sets = match store {
+            Storage::Folder(p) => plan::driver_sets(p),
+            Storage::Remote(_) => vec![],
+        };
         if sets.is_empty() {
             sets = os::letters_in_use()
                 .into_iter()
@@ -370,10 +421,11 @@ impl App {
     // ---------- writing ----------
 
     fn image(&self, restic: &Restic, image: &Snapshot, disk: &Disk, efi: char, windows: char) -> Result<()> {
-        println!("\nPreparing disk {} ...", disk.number);
         let script = std::env::temp_dir().join("rustbackup-disk.txt");
         std::fs::write(&script, plan::partition_script(disk.number, efi, windows))?;
-        quiet("diskpart", &[OsStr::new("/s"), script.as_os_str()])?;
+        ui::busy(&format!("\nPreparing disk {}", disk.number), || {
+            quiet("diskpart", &[OsStr::new("/s"), script.as_os_str()])
+        })?;
         let _ = std::fs::remove_file(&script);
         if os::disk_of(windows) != Some(disk.number) {
             bail!("Drive {windows}: did not appear on disk {}.", disk.number);
@@ -402,12 +454,22 @@ impl App {
                 return Err(e).context("Starting wimlib");
             }
         };
-        let copied = copy(source.stdout.take().unwrap(), apply.stdin.take().unwrap(), plan::bytes(image));
-        if copied.is_err() {
-            let _ = source.kill();
+        let (total, moved, all) = (plan::bytes(image), AtomicU64::new(0), AtomicBool::new(false));
+        let line = |t: Duration| describe_image(moved.load(Ordering::Relaxed), total, all.load(Ordering::Relaxed), t);
+        let (copied, a, b) = ui::watch(line, || {
+            let copied = copy(source.stdout.take().unwrap(), apply.stdin.take().unwrap(), &moved);
+            if copied.is_err() {
+                let _ = source.kill();
+            }
+            all.store(true, Ordering::Relaxed);
+            (copied, apply.wait(), source.wait())
+        });
+        let (a, b) = (a?, b?);
+        // wimlib checks every file against its checksum. It ends as soon as it has them all and
+        // leaves the index behind them unread: a pipe that it closed is then not an error
+        if a.success() {
+            return Ok(());
         }
-        let (a, b) = (apply.wait()?, source.wait()?);
-        println!();
         let tail = |n: &str| {
             let t = std::fs::read_to_string(logs.join(n)).unwrap_or_default();
             t.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no details").to_string()
@@ -415,15 +477,18 @@ impl App {
         if !b.success() && copied.is_ok() {
             bail!("Reading the backup: {}", tail("restic.log"));
         }
-        if !a.success() {
-            bail!("Writing Windows: {}", tail("wimlib-errors.log"));
+        let said = tail("wimlib-errors.log");
+        match copied {
+            Err(e) if format!("{e}") == READING => Err(e),
+            _ => bail!("Writing Windows: {said} ({a})"),
         }
-        copied?;
-        Ok(())
     }
 
     fn make_bootable(&self, efi: char, windows: char) -> Result<()> {
-        println!("Making the disk start by itself ...");
+        ui::busy("Making the disk start by itself", || self.boot_files(efi, windows))
+    }
+
+    fn boot_files(&self, efi: char, windows: char) -> Result<()> {
         let win = root(windows).join("Windows");
         let target = format!("{efi}:");
         let args = [win.as_os_str(), "/s".as_ref(), target.as_ref(), "/f".as_ref(), "UEFI".as_ref()];
@@ -446,43 +511,62 @@ impl App {
         r
     }
 
-    fn files(&self, restic: &Restic, u: &Unfinished, windows: char) -> Result<()> {
+    fn files(&self, store: &Storage, restic: &Restic, u: &Unfinished, windows: char) -> Result<()> {
         let target = root(windows);
         let args = plan::files_args(&u.files, &target);
-        loop {
-            println!("\nRestoring the files. After an interruption, start from the USB stick again to continue.");
-            let mut last = Instant::now() - Duration::from_secs(1);
-            let r = restic.run(
-                JobKind::Restore,
-                &args,
-                &target.join(LOGS),
-                &AtomicBool::new(false),
-                &AtomicBool::new(false),
-                |p| {
-                    if last.elapsed() >= Duration::from_millis(900) {
-                        last = Instant::now();
-                        ui::progress(&describe(p));
+        let logs = target.join(LOGS);
+        // Links in the files point to C:, and here that is no drive or the USB stick. restic could
+        // not tell a link to a folder from one to a file then, and would make the wrong kind
+        let mut restic = restic.clone();
+        let mut letters = Vec::new();
+        if self.pe {
+            // The backups themselves can be on the drive that has the letter now
+            if restic.repository.get(..2).is_some_and(|d| d.eq_ignore_ascii_case("C:")) && windows != 'C' {
+                let used = os::letters_in_use();
+                if let Some(l) = ('F'..='W').rev().find(|l| !used.contains(l)) {
+                    if let Some(a) = os::alias(l, 'C') {
+                        letters.push(a);
+                        restic.repository.replace_range(..1, &l.to_string());
                     }
-                },
-            );
+                }
+            }
+            letters.extend(os::alias('C', windows));
+        }
+        loop {
+            let _ = std::fs::remove_file(logs.join(NOT_RESTORED));
+            println!("\nRestoring the files. After an interruption, start from the USB stick again to continue.");
+            let start = Instant::now();
+            let mut last = start - Duration::from_secs(1);
+            let r = restic.run(JobKind::Restore, &args, &logs, &AtomicBool::new(false), &AtomicBool::new(false), |p| {
+                if last.elapsed() >= Duration::from_millis(900) {
+                    last = Instant::now();
+                    ui::progress(&describe(p, start.elapsed()));
+                }
+            });
             println!();
             match r {
                 Ok(o) if o.code == 0 => break,
                 Ok(o) => {
-                    println!("restic ended with code {} and {} errors.", o.code, o.errors);
-                    if let Some(e) = o.last_error {
-                        println!("The last one: {e}");
+                    let (details, missing): (Vec<_>, Vec<_>) = o.messages.iter().partition(|e| plan::only_details(e));
+                    if missing.is_empty() && !details.is_empty() && details.len() as u64 == o.errors {
+                        println!("All files are back. A date or a permission could not be set on {}:", details.len());
+                        list_errors(&logs, &details);
+                        break;
+                    }
+                    if missing.is_empty() {
+                        println!("{}", o.last_error.unwrap_or_else(|| format!("restic ended with code {}.", o.code)));
+                    } else {
+                        println!("These {} were not restored:", missing.len());
+                        list_errors(&logs, &missing);
                     }
                 }
                 Err(e) => println!("{e:#}"),
             }
-            println!("Details are in {}.", target.join(LOGS).display());
             println!("Trying again keeps what is already back and fetches only the rest.");
             match ui::ask("Enter = try again, F = finish without the missing files")?.to_ascii_lowercase().as_str() {
                 "f" => break,
                 _ => {
-                    let store = Path::new(&restic.repository).to_path_buf();
-                    if let Err(e) = self.storage_again(&store) {
+                    if let Err(e) = self.storage_again(store) {
                         println!("{e:#}");
                     }
                 }
@@ -532,42 +616,16 @@ fn network_infs(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn reachable(host: &str) -> bool {
+fn reachable(nas: &Nas) -> bool {
     let until = Instant::now() + Duration::from_secs(20);
     loop {
-        let ok = (host, 445)
+        let ok = (nas.host.as_str(), nas.port())
             .to_socket_addrs()
             .is_ok_and(|mut a| a.any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok()));
         if ok || Instant::now() > until {
             return ok;
         }
         std::thread::sleep(Duration::from_secs(1));
-    }
-}
-
-/// `None` asks for the address again. Three wrong passwords in a row could make a NAS
-/// block this PC, so the user decides about each further try.
-fn login(nas: &mut Nas) -> Result<Option<PathBuf>> {
-    let mut show = false;
-    loop {
-        let password = ui::ask_hidden(&format!("Password of NAS user {}", nas.user), show)?;
-        match platform::connect_share(nas, &password) {
-            Ok(()) => return Ok(Some(nas.root().into())),
-            Err(ShareError::Login(e)) => {
-                println!("{e}");
-                println!("Many wrong passwords can make the NAS block this PC for a while.");
-                let user = ui::ask(&format!("NAS user (Enter = {})", nas.user))?;
-                if !user.is_empty() {
-                    nas.user = user;
-                }
-                println!("The keyboard may use another language here than in Windows.");
-                show = ui::yes("Show the password while you type?", true)?;
-            }
-            Err(ShareError::Other(e)) => {
-                println!("{e}");
-                return Ok(None);
-            }
-        }
     }
 }
 
@@ -644,35 +702,61 @@ fn free_letters() -> Result<(char, char)> {
     free.next().zip(free.next()).map(|(w, e)| (e, w)).context("There are not enough free drive letters.")
 }
 
-fn copy(mut from: impl Read, mut to: impl Write, total: u64) -> Result<()> {
+/// The first few on the screen, and all of them in a file on the restored drive.
+fn list_errors(logs: &Path, errors: &[&String]) {
+    const SHOWN: usize = 12;
+    for e in errors.iter().take(SHOWN) {
+        println!("  {}", e.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    if errors.len() > SHOWN {
+        println!("  and {} more", errors.len() - SHOWN);
+    }
+    let text: String = errors.iter().map(|e| format!("{e}\r\n")).collect();
+    if std::fs::write(logs.join(NOT_RESTORED), text).is_ok() {
+        println!("The whole list will be in C:\\{LOGS}\\{NOT_RESTORED} of the restored Windows.");
+    }
+}
+
+const READING: &str = "Reading the backup";
+
+fn copy(mut from: impl Read, mut to: impl Write, moved: &AtomicU64) -> Result<()> {
     let mut buf = vec![0; 1 << 20];
-    let (mut done, start) = (0u64, Instant::now());
-    let mut last = start;
     loop {
-        let n = from.read(&mut buf).context("Reading the backup")?;
+        let n = from.read(&mut buf).context(READING)?;
         if n == 0 {
             return to.flush().context("Writing Windows");
         }
         to.write_all(&buf[..n]).context("Writing Windows")?;
-        done += n as u64;
-        if last.elapsed() >= Duration::from_secs(1) {
-            last = Instant::now();
-            let speed = done as f64 / start.elapsed().as_secs_f64();
-            let part = if total > 0 { format!("{:.1}%  ", 100.0 * done as f64 / total as f64) } else { String::new() };
-            ui::progress(&format!("  {part}{}  {:.0} MB/s", ui::size(done), speed / 1e6));
-        }
+        moved.fetch_add(n as u64, Ordering::Relaxed);
     }
 }
 
-fn describe(p: &Progress) -> String {
-    let left = p.eta_seconds.map_or(String::new(), |s| format!("  {} h {:02} min left", s / 3600, s % 3600 / 60));
+fn describe_image(moved: u64, total: u64, all: bool, time: Duration) -> String {
+    let time_text = ui::clock(time);
+    if all {
+        return format!("  100%  finishing the files, this can take minutes  {time_text}");
+    }
+    if moved == 0 {
+        return format!("  waiting for the first data  {time_text}");
+    }
+    let part = if total > 0 { format!("{:.1}%  ", 100.0 * moved as f64 / total as f64) } else { String::new() };
+    let speed = moved as f64 / time.as_secs_f64().max(1.0) / 1e6;
+    format!("  {part}{} of {}  {speed:.0} MB/s  {time_text}", ui::size(moved), ui::size(total))
+}
+
+fn describe(p: &Progress, time: Duration) -> String {
+    if p.bytes_total == 0 {
+        return format!("  reading the backup  {}", ui::clock(time));
+    }
+    let left = p.eta_seconds.map_or(String::new(), |s| format!("  {}:{:02} h left", s / 3600, s % 3600 / 60));
     format!(
-        "  {:.1}%  {} of {}  {:.0} MB/s{left}  {} errors",
+        "  {:.1}%  {} of {}  {:.0} MB/s{left}  {} errors  {}",
         p.percent.unwrap_or(0.0),
         ui::size(p.bytes_done),
         ui::size(p.bytes_total),
         p.bytes_per_second / 1e6,
-        p.errors
+        p.errors,
+        ui::clock(time)
     )
 }
 
@@ -708,13 +792,13 @@ fn fix_registry(hive: &str, windows: char) -> Result<()> {
 }
 
 fn add_drivers(d: &plan::DriverSet, windows: char) {
-    println!("Adding the drivers of {} ...", d.name);
     let image = format!("/Image:{windows}:\\");
     let folder = format!("/Driver:{}", d.dir.display());
     let scratch = root(windows).join("rustbackup-scratch");
     let _ = std::fs::create_dir_all(&scratch);
     let temp = format!("/ScratchDir:{}", scratch.display());
-    if let Err(e) = quiet("dism", &[&image, "/Add-Driver", &folder, "/Recurse", &temp]) {
+    let add = || quiet("dism", &[&image, "/Add-Driver", &folder, "/Recurse", &temp]);
+    if let Err(e) = ui::busy(&format!("Adding the drivers of {} (can take minutes)", d.name), add) {
         let text = format!("{e:#}");
         let _ = std::fs::write(root(windows).join(LOGS).join("drivers.log"), &text);
         println!("Some drivers were not added. Windows can usually still start and find them itself.");

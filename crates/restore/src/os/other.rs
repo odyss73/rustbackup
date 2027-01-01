@@ -18,3 +18,9 @@ pub fn letters_in_use() -> Vec<char> {
     vec![]
 }
 pub fn use_utf8() {}
+
+pub struct Alias;
+
+pub fn alias(_: char, _: char) -> Option<Alias> {
+    None
+}

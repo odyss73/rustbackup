@@ -8,7 +8,10 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Storage::FileSystem::{BusTypeUsb, GetLogicalDrives, FILE_SHARE_READ, FILE_SHARE_WRITE};
+use windows_sys::Win32::Storage::FileSystem::{
+    BusTypeUsb, DefineDosDeviceW, GetLogicalDrives, QueryDosDeviceW, DDD_EXACT_MATCH_ON_REMOVE, DDD_RAW_TARGET_PATH,
+    DDD_REMOVE_DEFINITION, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 use windows_sys::Win32::System::Console::*;
 use windows_sys::Win32::System::Ioctl::*;
 use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -141,4 +144,55 @@ pub fn letters_in_use() -> Vec<char> {
     // SAFETY: no arguments
     let mask = unsafe { GetLogicalDrives() };
     (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i) as char).collect()
+}
+
+/// What a drive letter stands for, such as `\Device\HarddiskVolume3`.
+fn device_name(letter: char) -> Option<Vec<u16>> {
+    let mut out = [0u16; 512];
+    // SAFETY: a live string that ends with a zero, and a buffer with its real size
+    let n = unsafe { QueryDosDeviceW(wide(&format!("{letter}:")).as_ptr(), out.as_mut_ptr(), out.len() as u32) };
+    let end = out[..n as usize].iter().position(|c| *c == 0)?;
+    (end > 0).then(|| out[..=end].to_vec())
+}
+
+/// Lets a letter stand for another drive too. What the letter meant before comes back when
+/// this is dropped.
+pub struct Alias(Vec<u16>, Vec<u16>);
+
+pub fn alias(letter: char, of: char) -> Option<Alias> {
+    let target = device_name(of)?;
+    if device_name(letter).as_ref() == Some(&target) {
+        return None;
+    }
+    let name = wide(&format!("{letter}:"));
+    // SAFETY: two live strings that end with a zero
+    let ok = unsafe { DefineDosDeviceW(DDD_RAW_TARGET_PATH, name.as_ptr(), target.as_ptr()) };
+    (ok != 0).then_some(Alias(name, target))
+}
+impl Drop for Alias {
+    fn drop(&mut self) {
+        let what = DDD_RAW_TARGET_PATH | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE;
+        // SAFETY: the same two strings as in `alias`
+        unsafe { DefineDosDeviceW(what, self.0.as_ptr(), self.1.as_ptr()) };
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_letter_can_stand_for_another_drive_for_a_while() {
+        let free = ('F'..='Y').rev().find(|l| !letters_in_use().contains(l)).unwrap();
+        let there = format!(r"{free}:\Windows\System32\ntdll.dll");
+        let a = alias(free, 'C').unwrap();
+        assert!(std::fs::metadata(&there).is_ok());
+        assert!(alias(free, 'C').is_none(), "it already does");
+        drop(a);
+        assert!(std::fs::metadata(&there).is_err());
+    }
 }

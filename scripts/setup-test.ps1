@@ -36,7 +36,7 @@ Assert ((Get-Service rustbackup).Status -eq 'Running') 'the service runs'
 Start-Sleep -Seconds 2
 $s = (& $svc status) -join "`n" | ConvertFrom-Json
 Assert ((Get-Entry).DisplayVersion -eq $s.version) "Windows lists version $($s.version)"
-foreach ($f in 'rustbackup.exe', 'rustbackup-restore.exe', 'restore-usb.ps1', 'tools\restic.exe', 'tools\wimlib\wimlib-imagex.exe') {
+foreach ($f in 'rustbackup.exe', 'rustbackup-restore.exe', 'restore-usb.ps1', 'tools\restic.exe', 'tools\rclone.exe', 'tools\wimlib\wimlib-imagex.exe') {
     Assert (Test-Path "$app\$f") $f
 }
 Assert (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\rustbackup.lnk") 'the Start menu entry'
@@ -44,4 +44,12 @@ if ($Update) {
     Assert ((Get-CimInstance Win32_Service -Filter "Name='rustbackup'").ProcessId -ne $start) 'the service was restarted'
     Assert ((Get-FileHash "$data\config.json").Hash -eq $config) 'the settings stayed'
     Assert ($s.history.files_ok -eq $before.files_ok) 'the history stayed'
+}
+if ($Update) {
+    # The button of the panel. The runner is an administrator already
+    Stop-Service rustbackup
+    $p = Start-Process "$app\rustbackup.exe" -ArgumentList '--start-service' -PassThru
+    $null = $p.Handle
+    Assert ($p.WaitForExit(30000) -and $p.ExitCode -eq 0) 'the panel starts the service'
+    Assert ((Get-Service rustbackup).Status -in 'Running', 'StartPending') 'it runs again'
 }

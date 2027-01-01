@@ -88,6 +88,7 @@ pub fn reply(r: &Request) -> Response {
                 share: "Backup".into(),
                 user: "backup".into(),
                 mac: Some("00-00-5E-00-53-01".into()),
+                ..Default::default()
             }),
             sources: vec!["C:\\".into(), "D:\\".into()],
             system_image: true,

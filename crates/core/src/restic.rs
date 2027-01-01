@@ -2,13 +2,14 @@
 
 use crate::platform::{Group, GroupIo};
 use crate::proto::{JobKind, Progress, Snapshot};
+use crate::remote::{self, Remote};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -24,12 +25,16 @@ pub const STALL: Duration = Duration::from_secs(300);
 const LOG_EVERY: Duration = Duration::from_secs(300);
 /// A held file backup or image keeps its shadow copy, which needs more space the longer it stays.
 const MAX_HOLD: Duration = Duration::from_secs(8 * 3600);
+/// For short commands over rclone. A Windows share has the limits of Windows.
+const SHORT_LIMIT: Duration = Duration::from_secs(600);
 const WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct Restic {
     pub exe: PathBuf,
     pub repository: String,
+    /// Set when rclone carries the data.
+    pub rclone: Option<Remote>,
     pub password: String,
     pub cache: PathBuf,
     /// Global options.
@@ -125,8 +130,12 @@ pub struct Outcome {
     pub code: i32,
     pub cancelled: bool,
     pub errors: u64,
+    /// "path: cause" of each, up to a limit.
+    pub messages: Vec<String>,
     pub last_error: Option<String>,
 }
+
+const MAX_MESSAGES: usize = 10_000;
 
 enum Event {
     Out(String),
@@ -152,10 +161,9 @@ impl Restic {
     pub fn command(&self) -> Command {
         let mut c = Command::new(&self.exe);
         // Nothing from the environment of the service may redirect restic
-        for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().to_ascii_uppercase().starts_with("RESTIC_") {
-                c.env_remove(k);
-            }
+        remote::clean_env(&mut c, "RESTIC_");
+        if let Some(r) = &self.rclone {
+            r.prepare(&mut c);
         }
         c.env("RESTIC_REPOSITORY", &self.repository)
             .env("RESTIC_PASSWORD", &self.password)
@@ -170,8 +178,45 @@ impl Restic {
 
     /// Short commands: returns the exit code, stdout and stderr.
     pub fn output(&self, args: &[&str]) -> Result<(i32, Vec<u8>, String)> {
-        let o = self.command().args(args).output().with_context(|| format!("Starting {}", self.exe.display()))?;
-        Ok((o.status.code().unwrap_or(-1), o.stdout, String::from_utf8_lossy(&o.stderr).trim().to_string()))
+        let mut c = self.command();
+        c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = c.spawn().with_context(|| format!("Starting {}", self.exe.display()))?;
+        // rclone belongs to the group, so that it never outlives restic
+        let group = match Group::new(&child) {
+            Ok(g) => Some(g),
+            // Windows refuses a program that has already ended, and a short command can be that fast
+            Err(_) if ends_within(&mut child, Duration::from_secs(1)) => None,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+        let read = |mut r: Box<dyn Read + Send>| {
+            std::thread::spawn(move || {
+                let mut v = Vec::new();
+                let _ = r.read_to_end(&mut v);
+                v
+            })
+        };
+        let (out, err) = (read(Box::new(child.stdout.take().unwrap())), read(Box::new(child.stderr.take().unwrap())));
+        let start = Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait()? {
+                break s;
+            }
+            if self.rclone.is_some() && start.elapsed() > SHORT_LIMIT {
+                match &group {
+                    Some(g) => g.kill(&mut child),
+                    None => drop(child.kill()),
+                }
+                let _ = child.wait();
+                bail!("The server stopped answering.");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+        Ok((status.code().unwrap_or(-1), out, String::from_utf8_lossy(&err).trim().to_string()))
     }
 
     /// The id of the key that belongs to the password.
@@ -236,17 +281,17 @@ impl Restic {
         let (mut bytes, mut io) = (Meter::new(start), Meter::new(start));
         let (mut next_tick, mut next_log) = (start, start + LOG_EVERY);
         let (mut cancelled, mut stalled) = (false, false);
-        let mut last_error = None;
+        let (mut last_error, mut messages) = (None, Vec::new());
         let mut held: Option<Instant> = None;
 
         loop {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Event::Out(line)) => match serde_json::from_str::<Message>(&line) {
-                    Ok(m) => apply(m, &mut p, &mut last_error, &log),
+                    Ok(m) => apply(m, &mut p, &mut last_error, &mut messages, &log),
                     Err(_) => log(&line),
                 },
                 Ok(Event::Err(line)) => match serde_json::from_str::<Message>(&line) {
-                    Ok(m) => apply(m, &mut p, &mut last_error, &log),
+                    Ok(m) => apply(m, &mut p, &mut last_error, &mut messages, &log),
                     Err(_) => {
                         log(&line);
                         last_error = Some(line);
@@ -254,6 +299,10 @@ impl Restic {
                 },
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if kind == JobKind::Image && p.bytes_done > 0 {
+                let read = if p.estimated { None } else { group.io().map(|io| io.read) };
+                estimate(&mut p, read);
             }
             if cancel.load(Ordering::Relaxed) && !cancelled {
                 cancelled = true;
@@ -324,11 +373,43 @@ impl Restic {
         }
         let status = child.wait()?;
         report(&p);
-        Ok(Outcome { code: status.code().unwrap_or(-1), cancelled, errors: p.errors, last_error })
+        Ok(Outcome { code: status.code().unwrap_or(-1), cancelled, errors: p.errors, messages, last_error })
     }
 }
 
-fn apply(m: Message, p: &mut Progress, last_error: &mut Option<String>, log: &impl Fn(&str)) {
+fn ends_within(child: &mut Child, limit: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(10)),
+            _ => return false,
+        }
+    }
+}
+
+/// restic does not know how large the image will be. wimlib reads everything once before the
+/// first byte arrives and then again to send it, so what was read until then is the size.
+/// `read`: now, while `io_read` in `p` is from the last tick.
+fn estimate(p: &mut Progress, read: Option<u64>) {
+    if !p.estimated {
+        let Some(read) = read.filter(|_| p.bytes_done > 0 && p.bytes_total == 0) else { return };
+        // What has arrived meanwhile was read twice more: from the disk and from the pipe
+        p.bytes_total = read.saturating_sub(2 * p.bytes_done).max(p.io_read.unwrap_or(0));
+        p.estimated = true;
+    }
+    p.bytes_total = p.bytes_total.max(p.bytes_done);
+    // The end itself comes when restic says so
+    p.percent = Some((p.bytes_done as f64 / p.bytes_total.max(1) as f64 * 100.0).min(99.0));
+}
+
+fn apply(
+    m: Message,
+    p: &mut Progress,
+    last_error: &mut Option<String>,
+    messages: &mut Vec<String>,
+    log: &impl Fn(&str),
+) {
     match m {
         Message::Status {
             percent_done,
@@ -342,10 +423,12 @@ fn apply(m: Message, p: &mut Progress, last_error: &mut Option<String>, log: &im
             bytes_skipped,
             current_files,
         } => {
-            p.percent = (total_bytes > 0).then_some((percent_done * 100.0).clamp(0.0, 100.0));
+            if !p.estimated {
+                p.percent = (total_bytes > 0).then_some((percent_done * 100.0).clamp(0.0, 100.0));
+                p.bytes_total = total_bytes;
+            }
             p.files_total = total_files;
             p.files_done = files_done + files_restored + files_skipped;
-            p.bytes_total = total_bytes;
             p.bytes_done = bytes_done + bytes_restored + bytes_skipped;
             p.current = current_files;
         }
@@ -353,6 +436,9 @@ fn apply(m: Message, p: &mut Progress, last_error: &mut Option<String>, log: &im
             p.errors += 1;
             let text = format!("{item}: {}", error.message);
             log(&format!("ERROR {text}"));
+            if messages.len() < MAX_MESSAGES {
+                messages.push(text.clone());
+            }
             *last_error = Some(text);
         }
         Message::ExitError { message } => {
@@ -406,6 +492,49 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_ends_at_once_is_not_an_error() {
+        let (exe, args) = if cfg!(windows) { ("cmd", ["/c", "exit 3"]) } else { ("sh", ["-c", "exit 3"]) };
+        let r = Restic {
+            exe: exe.into(),
+            repository: String::new(),
+            rclone: None,
+            password: String::new(),
+            cache: std::env::temp_dir(),
+            options: vec![],
+            remote: false,
+        };
+        for _ in 0..200 {
+            assert_eq!(r.output(&args).unwrap().0, 3);
+        }
+        // The case that is otherwise a matter of luck
+        let mut c = r.command().args(args).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let refused = Group::new(&c).is_err();
+        assert!(!refused || ends_within(&mut c, Duration::from_secs(1)));
+        println!("a group for an ended program is refused: {refused}");
+        let _ = c.wait();
+    }
+
+    #[test]
+    fn the_first_pass_tells_the_size_of_the_image() {
+        let status = |done: u64| {
+            serde_json::from_str(&format!(r#"{{"message_type":"status","total_files":1,"bytes_done":{done}}}"#))
+                .unwrap()
+        };
+        let mut p = Progress { io_read: Some(700), ..Default::default() };
+        estimate(&mut p, Some(800));
+        assert!(!p.estimated && p.percent.is_none(), "still reading for the first time");
+        apply(status(100), &mut p, &mut None, &mut vec![], &|_| {});
+        estimate(&mut p, Some(1200));
+        apply(status(500), &mut p, &mut None, &mut vec![], &|_| {});
+        estimate(&mut p, None);
+        assert_eq!((p.estimated, p.bytes_total, p.percent), (true, 1000, Some(50.0)));
+        apply(status(1200), &mut p, &mut None, &mut vec![], &|_| {});
+        estimate(&mut p, None);
+        assert_eq!((p.bytes_total, p.percent), (1200, Some(99.0)));
+    }
+
+    #[test]
     fn unknown_messages_are_ignored() {
         assert!(matches!(serde_json::from_str(r#"{"message_type":"new","x":1}"#).unwrap(), Message::Other));
     }
@@ -415,10 +544,10 @@ mod tests {
         let mut p = Progress::default();
         let mut e = None;
         let line = r#"{"message_type":"status","percent_done":0.25,"total_files":8,"files_done":2,"total_bytes":400,"bytes_done":100,"current_files":["/a"]}"#;
-        apply(serde_json::from_str(line).unwrap(), &mut p, &mut e, &|_| {});
+        apply(serde_json::from_str(line).unwrap(), &mut p, &mut e, &mut vec![], &|_| {});
         assert_eq!((p.percent, p.files_done, p.bytes_done), (Some(25.0), 2, 100));
         let line = r#"{"message_type":"error","error":{"message":"denied"},"during":"archival","item":"/b"}"#;
-        apply(serde_json::from_str(line).unwrap(), &mut p, &mut e, &|_| {});
+        apply(serde_json::from_str(line).unwrap(), &mut p, &mut e, &mut vec![], &|_| {});
         assert_eq!((p.errors, e.as_deref()), (1, Some("/b: denied")));
     }
 }

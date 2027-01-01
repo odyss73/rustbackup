@@ -43,6 +43,8 @@ pub struct Progress {
     pub files_total: u64,
     pub bytes_done: u64,
     pub bytes_total: u64,
+    /// The total and the percentage are estimates.
+    pub estimated: bool,
     /// Average over the last minute.
     pub bytes_per_second: f64,
     pub eta_seconds: Option<u64>,
@@ -159,7 +161,7 @@ pub enum Request {
     Resume,
     /// `None` keeps the stored password. A new one is refused when it does not open the backups.
     Configure {
-        settings: Settings,
+        settings: Box<Settings>,
         nas_password: Option<String>,
         repository_password: Option<String>,
     },

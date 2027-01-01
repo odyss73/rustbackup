@@ -35,10 +35,19 @@ foreach ($d in Get-ChildItem C:\Windows\System32\*-*\bootstr.dll.mui) {
 Copy-Item C:\Windows\System32\config\BCD-Template "$fake\Windows\System32\config"
 Invoke-Native { reg save HKLM\SYSTEM "$fake\Windows\System32\config\SYSTEM" }
 Set-Content "$fake\Program Files\App\app.txt" 'from the image'
+# Windows has very many files, and an image ends with an index of them. wimlib does not read that
+# index, so it closes the pipe before the end. With few files nobody notices
+foreach ($i in 0..39) {
+    $dir = New-Item -ItemType Directory "$fake\Program Files\Many\$i" -Force
+    foreach ($n in 0..999) { [IO.File]::WriteAllText("$dir\$n.txt", "$i $n") }
+}
 
 New-Item -ItemType Directory -Path 'C:\rb-files\me', 'C:\Program Files\rb-app' -Force | Out-Null
 Set-Content -LiteralPath 'C:\rb-files\me\letter.txt' 'my letter'
 Set-Content -LiteralPath 'C:\Program Files\rb-app\app.txt' 'from the file backup'
+# Links, as programs and their caches make them: to a folder, and to nothing any more
+New-Item -ItemType SymbolicLink -Path 'C:\rb-files\to-folder' -Target 'C:\rb-files\me' | Out-Null
+cmd /c 'mklink C:\rb-files\to-nothing C:\rb-files\gone' | Out-Null
 
 $passwords = @{ 'restic' = 'first computer password'; 'laptop2' = 'second computer password' }
 foreach ($pc in $passwords.Keys) {
@@ -84,6 +93,7 @@ Assert ((Get-Disk -Number $disk).PartitionStyle -eq 'RAW') 'and leaves the disk 
 
 $r = Invoke-Restore ($start + @("$disk", "ERASE $disk", ''))
 Assert ($r.Code -eq 0 -and $r.Text -match 'The restore is complete') 'the restore ends well'
+Assert ($r.Text -match 'All files are back' -and $r.Text -match 'to-nothing') 'a dead link is named and does not stop the restore'
 Assert ($r.Text -match '1\. TOWER') 'the list shows the name of the computer'
 
 $parts = Get-Partition -DiskNumber $disk
@@ -92,6 +102,7 @@ $w = ($parts | Where-Object { $_.Type -eq 'Basic' }).DriveLetter
 $s = 'V'
 Assert ((Get-Content "${w}:\rb-files\me\letter.txt") -eq 'my letter') 'personal files are back'
 Assert ((Get-Content "${w}:\Program Files\App\app.txt") -eq 'from the image') 'programs are back'
+Assert (@(Get-ChildItem "${w}:\Program Files\Many" -Recurse -File).Count -eq 40000 -and (Get-Content "${w}:\Program Files\Many\39\999.txt") -eq '39 999') 'an image with very many files is complete'
 Assert (-not (Test-Path "${w}:\Program Files\rb-app")) 'programs come from the image only'
 Assert (-not (Test-Path "${w}:\rustbackup-unfinished.json")) 'nothing is left unfinished'
 Assert (Test-Path "${s}:\EFI\Microsoft\Boot\BCD") 'the disk has a boot menu'
@@ -117,6 +128,20 @@ $r = Invoke-Restore @('y', $nasPassword, $passwords['laptop2'], '')
 Assert ($r.Code -eq 0) 'the interrupted restore goes on'
 Assert (Test-Path "${w}:\rb-files\me\letter.txt") 'and brings back what was missing'
 Assert (-not (Test-Path "${w}:\rustbackup-unfinished.json")) 'and is finished now'
+
+# --- the same storage through SFTP ---
+$rclone = Join-Path $app 'tools\rclone.exe'
+Copy-Item $rclone $usb
+$server = Start-Process $rclone -PassThru -WindowStyle Hidden -ArgumentList 'serve', 'sftp', $share, '--addr', '127.0.0.1:2022', '--user', 'rbnas', '--pass', $nasPassword
+Start-Sleep -Seconds 3
+Set-Content "$usb\config.json" '{"nas":{"protocol":"sftp","host":"127.0.0.1","port":2022,"share":"","user":"rbnas","mac":null}}'
+$r = Invoke-Restore @($nasPassword, '1', $passwords['laptop2'], '', '', "$disk", 'no', 'q')
+Assert ($r.Text -match '1\. TOWER' -and $r.Text -match 'Cancelled') 'SFTP: the computers and their backups are listed'
+Remove-Item "${w}:\rb-files\me\letter.txt"
+@{ computer = 'TOWER'; repository = 'laptop2'; files = $id } | ConvertTo-Json | Set-Content "${w}:\rustbackup-unfinished.json" -Encoding ASCII
+$r = Invoke-Restore @('y', $nasPassword, $passwords['laptop2'], '')
+Assert ($r.Code -eq 0 -and (Test-Path "${w}:\rb-files\me\letter.txt")) 'SFTP: files are restored'
+Stop-Process -Id $server.Id
 
 Dismount-DiskImage -ImagePath $vhd | Out-Null
 Write-Host 'Restore test OK'

@@ -1,14 +1,15 @@
 //! Decides what to run and runs it. All jobs run one after the other on a single
 //! thread, so two of them can never compete for the disk.
 
-use crate::config::{Config, Settings};
+use crate::config::{Config, Nas, Protocol, Settings};
 use crate::legacy;
 use crate::logs;
 use crate::paths::{write_atomic, Paths};
 use crate::platform::{self, KeepAwake, ShareError, SystemMutex};
 use crate::proto::*;
+use crate::remote::{self, Remote};
 use crate::restic::{self, Outcome, Restic};
-use crate::restore_kit;
+use crate::restore_kit::{self, Storage};
 use crate::route::Route;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Duration as Days, Local};
@@ -105,8 +106,8 @@ fn next_run(s: &Settings, h: &History) -> Option<DateTime<Local>> {
     h.files_ok.filter(|_| s.automatic).map(|t| t + Days::hours(s.interval_hours.into()))
 }
 
-fn same_network(n: &crate::config::Nas) -> bool {
-    let open = (n.host.as_str(), 445)
+fn same_network(n: &Nas) -> bool {
+    let open = (n.host.as_str(), n.port())
         .to_socket_addrs()
         .ok()
         .and_then(|mut a| a.find(|a| a.is_ipv4()))
@@ -410,17 +411,37 @@ impl Engine {
         if !exe.is_file() {
             bail!("restic was not found at {}.", exe.display());
         }
+        let mut rclone = None;
         let (repository, options) = match access {
             Access::Route(r) => (r.repository_url(&config.settings), r.restic_options()),
-            _ => (config.settings.repository_url(), vec![]),
+            _ => {
+                rclone = self.rclone(config)?;
+                let folder = &config.settings.repository;
+                let url = rclone.as_ref().map(|r| r.repository(folder));
+                (url.unwrap_or_else(|| config.settings.repository_url()), vec![])
+            }
         };
         Ok(Restic {
             exe,
             repository,
+            rclone,
             options,
             remote: matches!(access, Access::Route(_)),
             password: config.repository_password_plain()?,
             cache: self.paths.cache(),
+        })
+    }
+
+    /// The way to storage that Windows cannot open by itself.
+    fn rclone(&self, config: &Config) -> Result<Option<Remote>> {
+        let Some(n) = config.settings.nas.as_ref().filter(|n| !n.protocol.is_folder()) else { return Ok(None) };
+        Remote::new(self.paths.rclone(), n, &config.nas_password_plain()?, &self.paths.data).map(Some)
+    }
+
+    fn storage(&self, config: &Config) -> Result<Option<Storage>> {
+        Ok(match self.rclone(config)? {
+            Some(r) => Some(Storage::Remote(r)),
+            None => restore_kit::storage_root(&config.settings).map(Storage::Folder),
         })
     }
 
@@ -431,7 +452,11 @@ impl Engine {
             Access::Offline => return Err(Failure::Offline),
         };
         let Some(n) = &nas else { return Ok(()) };
-        platform::connect_share(n, &config.nas_password_plain()?).map_err(|e| match e {
+        let tried = match self.rclone(config)? {
+            Some(r) => r.check(),
+            None => platform::connect_share(n, &config.nas_password_plain()?),
+        };
+        tried.map_err(|e| match e {
             ShareError::Login(t) => Failure::Login(t),
             ShareError::Other(_) if matches!(access, Access::Direct) && !same_network(n) => Failure::Offline,
             ShareError::Other(t) => Failure::Other(anyhow!(t)),
@@ -439,7 +464,10 @@ impl Engine {
     }
 
     fn refresh_space(&self, r: &Restic) {
-        let v = platform::space(&r.repository);
+        let v = match &r.rclone {
+            Some(r) => r.space(),
+            None => platform::space(&r.repository),
+        };
         self.lock().space = v;
     }
 
@@ -481,7 +509,8 @@ impl Engine {
         self.refresh_space(&restic);
         if matches!(access, Access::Direct) && kind != JobKind::Restore {
             let (name, id) = (restore_kit::computer_name(), platform::machine_id());
-            if let Err(e) = restore_kit::announce(&config.settings, &name, id.as_deref()) {
+            let announce = |at| restore_kit::announce(&at, &config.settings, &name, id.as_deref());
+            if let Err(e) = self.storage(config).and_then(|at| at.map_or(Ok(()), announce)) {
                 logs::write(&self.paths.logs(), kind, &format!("The note for the restore USB was not saved: {e:#}"));
             }
         }
@@ -572,7 +601,8 @@ impl Engine {
             if let Some(j) = &mut self.lock().job {
                 j.progress = p.clone();
             }
-            if last_space.elapsed() > Duration::from_secs(60) {
+            // rclone would hold up the progress, so there it is read once for each job
+            if last_space.elapsed() > Duration::from_secs(60) && r.rclone.is_none() {
                 last_space = Instant::now();
                 self.refresh_space(r);
             }
@@ -589,9 +619,15 @@ impl Engine {
         if cfg!(windows) {
             a.extend(args(&["--use-fs-snapshot", "--exclude-cloud-files"]));
         }
-        if !s.excludes.is_empty() {
+        let mut excludes = s.excludes.clone();
+        if cfg!(windows) {
+            // Links to apps of the Microsoft Store. Windows does not let other programs read
+            // them and makes them again with the app.
+            excludes.push(r"AppData\Local\Microsoft\WindowsApps".into());
+        }
+        if !excludes.is_empty() {
             let f = self.paths.data.join("excludes.txt");
-            write_atomic(&f, (s.excludes.join("\n") + "\n").as_bytes()).context("Writing the exclude list")?;
+            write_atomic(&f, (excludes.join("\n") + "\n").as_bytes()).context("Writing the exclude list")?;
             a.extend([OsString::from("--iexclude-file"), f.into()]);
         }
         a.push("--".into());
@@ -807,7 +843,7 @@ impl Engine {
                 Response::Ok
             }
             Request::Configure { settings, nas_password, repository_password } => {
-                self.configure(settings, nas_password, repository_password)?;
+                self.configure(*settings, nas_password, repository_password)?;
                 Response::Ok
             }
             Request::ChangePassword { new } => {
@@ -858,10 +894,17 @@ impl Engine {
         if !same_network(nas) {
             bail!("The NAS is not on this network. It is needed now to make a folder for this computer.");
         }
-        platform::connect_share(nas, &c.nas_password_plain()?)?;
-        let (root, name, id) = (nas.root(), restore_kit::computer_name(), platform::machine_id());
-        let folder = restore_kit::choose_folder(root.as_ref(), &name, id.as_deref())?;
-        restore_kit::note(root.as_ref(), &folder, &name, id.as_deref()).context("Writing to the share")?;
+        let c = Config { settings: s.clone(), ..c.clone() };
+        match self.connect(&c, &Access::Direct) {
+            Ok(()) => {}
+            Err(Failure::Login(t)) => bail!("{t}"),
+            Err(Failure::Other(e)) => return Err(e),
+            Err(_) => bail!("The NAS does not answer."),
+        }
+        let at = self.storage(&c)?.context("The repository is empty.")?;
+        let (name, id) = (restore_kit::computer_name(), platform::machine_id());
+        let folder = restore_kit::choose_folder(&at, &name, id.as_deref())?;
+        restore_kit::note(&at, &folder, &name, id.as_deref()).context("Writing to the storage")?;
         Ok(folder)
     }
 
@@ -890,9 +933,21 @@ impl Engine {
         if settings.nas.is_some() && c.nas_password.is_empty() {
             bail!("The NAS password is missing.");
         }
+        if let Some(n) = &mut settings.nas {
+            let old = c.settings.nas.as_ref();
+            // The first time, the user vouches for the server. After that its key has to stay the same
+            let same = old.is_some_and(|o| o.protocol == n.protocol && o.host == n.host && o.port() == n.port());
+            if n.protocol != Protocol::Sftp {
+                n.host_key = None;
+            } else if n.host_key.is_none() || !same {
+                n.host_key = Some(remote::host_key(&n.host, n.port()).context("Nothing was saved")?);
+            }
+        }
         // The connection is tried whenever it may have changed
         let new_nas = settings.nas.is_some() && (new_login || c.settings.nas != settings.nas);
-        if let Some(old) = c.settings.nas.as_ref().filter(|_| new_nas && self.lock().job.is_none()) {
+        if let Some(old) =
+            c.settings.nas.as_ref().filter(|n| n.protocol.is_folder() && new_nas && self.lock().job.is_none())
+        {
             platform::disconnect_share(old);
         }
         if automatic {
@@ -964,8 +1019,11 @@ impl Engine {
                 bail!("The repository {} is missing. Nothing was saved.", r.repository)
             }
             Found::NoRepository if c.settings.nas.is_some() && !r.remote => {
-                std::fs::create_dir_all(&r.repository)
-                    .with_context(|| format!("Nothing was saved. Making the folder {}", r.repository))?;
+                let made = match self.storage(c)? {
+                    Some(at) => at.make_dir(&c.settings.repository),
+                    None => Ok(()),
+                };
+                made.with_context(|| format!("Nothing was saved. Making the folder {}", c.settings.repository_url()))?;
             }
             Found::NoRepository => {}
         }
@@ -1059,6 +1117,9 @@ impl Engine {
                 r.validate()?;
                 if c.settings.nas.is_none() {
                     bail!("A route needs a NAS in the settings.");
+                }
+                if c.settings.nas.as_ref().is_some_and(|n| n.protocol != Protocol::Smb) {
+                    bail!("A route works only with a Windows share. With another protocol, type the other address in the settings.");
                 }
                 c.route = Some(r);
             }

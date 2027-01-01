@@ -37,7 +37,13 @@ pub fn import(dir: &Path) -> Result<Config> {
     let old: Old = serde_json::from_str(&read_text(&dir.join("config.json"))?)?;
     let mut settings = Settings {
         repository: "restic".into(),
-        nas: Some(Nas { host: old.nas_ip, share: old.share, user: old.nas_user, mac: Some(old.nas_mac) }),
+        nas: Some(Nas {
+            host: old.nas_ip,
+            share: old.share,
+            user: old.nas_user,
+            mac: Some(old.nas_mac),
+            ..Default::default()
+        }),
         sources: old.sources,
         system_image: true,
         ..Default::default()

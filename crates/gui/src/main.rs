@@ -3,11 +3,12 @@
 mod client;
 mod demo;
 mod os;
+mod usb;
 
 use chrono::{DateTime, Local, TimeZone};
 use client::{Client, Event, RouteAction, RouteEvent};
 use eframe::egui::{self, Align, Color32, Layout, RichText, TextEdit};
-use rustbackup_core::config::{Nas, Settings};
+use rustbackup_core::config::{Nas, Protocol, Settings};
 use rustbackup_core::proto::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,9 @@ fn main() {
             std::process::exit(client::elevated_request(job) as i32);
         }
     }
+    if args.iter().any(|a| a == START_SERVICE) {
+        std::process::exit(client::elevated_start() as i32);
+    }
     // Many PCs have no usable OpenGL: virtual machines, remote sessions, missing graphics
     // drivers. Direct3D always works there, if necessary on the processor alone. It gets
     // a new process, because the failed attempt may leave the window system half started.
@@ -45,6 +49,7 @@ fn main() {
 }
 
 const DIRECT3D: &str = "--direct3d";
+pub const START_SERVICE: &str = "--start-service";
 /// The window was created, so a later error is not about the graphics.
 static STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -116,7 +121,11 @@ impl Lang {
 struct Form {
     s: Settings,
     use_nas: bool,
+    protocol: Protocol,
     host: String,
+    port: String,
+    host_key: Option<String>,
+    any_certificate: bool,
     share: String,
     user: String,
     mac: String,
@@ -143,7 +152,11 @@ impl Form {
         *self = Self {
             use_nas: s.nas.is_some(),
             place,
+            protocol: n.protocol,
             host: n.host,
+            port: n.port.map(|p| p.to_string()).unwrap_or_default(),
+            host_key: n.host_key,
+            any_certificate: n.any_certificate,
             share: n.share,
             user: n.user,
             mac: n.mac.unwrap_or_default(),
@@ -165,6 +178,11 @@ impl Form {
         Settings {
             repository: text(&self.s.repository),
             nas: self.use_nas.then(|| Nas {
+                protocol: self.protocol,
+                // 0 is refused with an explanation
+                port: Some(text(&self.port)).filter(|p| !p.is_empty()).map(|p| p.parse().unwrap_or(0)),
+                host_key: self.host_key.clone(),
+                any_certificate: self.any_certificate,
                 host: text(&self.host),
                 share: text(&self.share),
                 user: text(&self.user),
@@ -197,6 +215,9 @@ struct App {
     route_busy: bool,
     /// Settings or a new password are on their way to the service.
     saving: bool,
+    usb: usb::Usb,
+    /// The user asked for the service to start.
+    starting: bool,
 }
 
 impl App {
@@ -221,11 +242,21 @@ impl App {
         let client = Client::new(ctx.clone(), demo);
         client.send(Request::Settings);
         client.send(Request::Drives);
+        // Set by a restart as administrator
+        let args: Vec<String> = std::env::args().collect();
+        let mut usb = usb::Usb::default();
+        let page = if usb.resume(&client, &args) {
+            Page::Usb
+        } else if args.iter().any(|a| a == "--settings") {
+            Page::Settings
+        } else {
+            Page::Overview
+        };
         Self {
             client,
+            usb,
             lang: Lang(greek),
-            // Set by a restart as administrator from the settings
-            page: if std::env::args().any(|a| a == "--settings") { Page::Settings } else { Page::Overview },
+            page,
             status: None,
             drives: vec![],
             snapshots: None,
@@ -241,6 +272,7 @@ impl App {
             was_running: false,
             route_busy: false,
             saving: false,
+            starting: false,
         }
     }
 
@@ -250,7 +282,7 @@ impl App {
                 Event::Status(s) => {
                     let back = matches!(self.status, Some(Err(_))) && s.is_ok();
                     let running = s.as_ref().is_ok_and(|s| s.job.as_ref().is_some_and(|j| !j.progress.held));
-                    let want = s.as_ref().is_ok_and(|s| s.keep_display_on) && running;
+                    let want = s.as_ref().is_ok_and(|s| s.keep_display_on) && running || self.usb.running();
                     if want != self.awake {
                         self.awake = want;
                         os::keep_display_on(want);
@@ -264,8 +296,20 @@ impl App {
                     self.was_running = running;
                     self.status = Some(s);
                     if back {
+                        self.notice = None;
                         self.client.send(Request::Settings);
                         self.client.send(Request::Drives);
+                    }
+                }
+                Event::Started(None) => {
+                    self.starting = false;
+                    self.notice = Some((WARN, declined(self.lang).into()));
+                }
+                // The next status says whether it runs. A reason was shown if it does not
+                Event::Started(Some(_)) => self.starting = false,
+                Event::Usb(e) => {
+                    if let Some(e) = self.usb.event(e, self.lang) {
+                        self.notice = Some((BAD, e));
                     }
                 }
                 Event::Failed(e) => {
@@ -322,7 +366,7 @@ impl App {
                 }
                 Event::Reply(r) => match r {
                     Response::Settings(s) => {
-                        if s.is_none() {
+                        if s.is_none() && self.page != Page::Usb {
                             self.page = Page::Settings;
                         }
                         self.form.load(s.map(|s| *s).unwrap_or_default());
@@ -404,18 +448,45 @@ impl App {
         ui.add_space(8.0);
     }
 
+    /// The panel asks again every second, so this goes away by itself.
+    fn no_service(&mut self, ui: &mut egui::Ui, error: &str) {
+        let l = self.lang;
+        // Windows starts the service about two minutes after its own start, on a slow PC later
+        let fresh = os::uptime().is_some_and(|t| t < std::time::Duration::from_secs(6 * 60));
+        if fresh || self.starting {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(l.t("Starting", "Ξεκινά")).size(18.0).color(ACCENT));
+            });
+            ui.label(if self.starting {
+                l.t("The service is being started.", "Το service ξεκινά τώρα.")
+            } else {
+                l.t(
+                    "Windows has just started, and rustbackup follows a few minutes later. This page changes by itself.",
+                    "Τα Windows μόλις άνοιξαν, και το rustbackup ξεκινά λίγα λεπτά μετά. Η σελίδα θα αλλάξει μόνη της.",
+                )
+            });
+        } else {
+            ui.label(RichText::new(l.t("The service is not running", "Το service δεν τρέχει")).size(18.0).color(BAD));
+            ui.label(l.t("No backups are made until it runs.", "Μέχρι να τρέξει, δεν γίνονται backup."));
+            ui.weak(error);
+        }
+        let b = egui::Button::new(l.t("Start now", "Εκκίνηση τώρα"));
+        if ui.add_enabled(!self.starting, b).clicked() {
+            self.starting = true;
+            self.notice = None;
+            self.client.start_service();
+        }
+    }
+
     fn overview(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
         ui.heading(l.t("Overview", "Επισκόπηση"));
         let s = match &self.status {
             Some(Ok(s)) => s.clone(),
             Some(Err(e)) => {
-                card(ui, |ui| {
-                    ui.label(
-                        RichText::new(l.t("The service is not running", "Το service δεν τρέχει")).size(18.0).color(BAD),
-                    );
-                    ui.label(e);
-                });
+                let e = e.clone();
+                card(ui, |ui| self.no_service(ui, &e));
                 return;
             }
             None => {
@@ -449,6 +520,12 @@ impl App {
             card(&mut c[1], |ui| {
                 ui.strong(l.t("Storage", "Αποθήκευση"));
                 match s.nas_online {
+                    Some(true) if self.form.s.nas.as_ref().is_some_and(|n| n.protocol != Protocol::Smb) => {
+                        drop(ui.colored_label(GOOD, l.t("The NAS answers", "Το NAS απαντά")))
+                    }
+                    Some(false) if self.form.s.nas.as_ref().is_some_and(|n| n.protocol != Protocol::Smb) => {
+                        drop(ui.colored_label(WARN, l.t("The NAS does not answer", "Το NAS δεν απαντά")))
+                    }
                     Some(true) => drop(ui.colored_label(GOOD, l.t("NAS on this network", "Το NAS είναι στο δίκτυο"))),
                     Some(false) if s.route.is_some() => {
                         let t = l.t("Away from the NAS, backing up through", "Μακριά από το NAS, backup μέσω");
@@ -552,6 +629,9 @@ impl App {
                 _ if comparing => egui::ProgressBar::new(0.0)
                     .animate(true)
                     .text(l.t("Comparing with the last backup", "Συγκρίνει με το προηγούμενο backup")),
+                Some(v) if p.estimated => {
+                    egui::ProgressBar::new(v as f32 / 100.0).text(format!("{} {v:.0}%", l.t("about", "περίπου")))
+                }
                 Some(v) => egui::ProgressBar::new(v as f32 / 100.0).text(format!("{v:.1}%")),
                 None => egui::ProgressBar::new(0.0).animate(true),
             };
@@ -567,7 +647,9 @@ impl App {
                         _ => l.t("Data", "Δεδομένα"),
                     };
                     cell(name, format!("{} / {}", size(p.bytes_done), size(p.bytes_total)));
-                    cell(l.t("Files", "Αρχεία"), format!("{} / {}", count(p.files_done), count(p.files_total)));
+                    if j.kind != JobKind::Image {
+                        cell(l.t("Files", "Αρχεία"), format!("{} / {}", count(p.files_done), count(p.files_total)));
+                    }
                     ui.end_row();
                 }
                 let mut cell = |k: &str, v: String| {
@@ -615,11 +697,18 @@ impl App {
                     "Στέλνει μόνο όσα δεν έχουν αποθηκευτεί. Το σύνολο μεγαλώνει όσο μετράει τα αρχεία.",
                 ));
             }
-            if j.kind == JobKind::Image && p.bytes_done == 0 {
-                ui.weak(l.t(
-                    "Reading everything once before sending. 0 bytes is normal at this stage.",
-                    "Διαβάζει πρώτα τα πάντα μία φορά πριν στείλει. Τα 0 bytes είναι φυσιολογικά σε αυτή τη φάση.",
-                ));
+            if j.kind == JobKind::Image {
+                ui.weak(if p.bytes_done == 0 {
+                    l.t(
+                        "Step 1 of 2: reading Windows and the programs once. Nothing is sent yet.",
+                        "Βήμα 1 από 2: διαβάζει μία φορά τα Windows και τα προγράμματα. Δεν στέλνει ακόμα τίποτα.",
+                    )
+                } else {
+                    l.t(
+                        "Step 2 of 2: reading them again and sending what is not stored yet. Thousands of small files make it slow at times.",
+                        "Βήμα 2 από 2: τα ξαναδιαβάζει και στέλνει όσα δεν έχουν αποθηκευτεί. Τα χιλιάδες μικρά αρχεία το κάνουν κατά διαστήματα αργό.",
+                    )
+                });
             }
             if p.idle_seconds >= 300 {
                 let t = l.t("No progress for", "Καμία πρόοδος εδώ και");
@@ -724,58 +813,8 @@ impl App {
 
     fn usb(&mut self, ui: &mut egui::Ui) {
         let l = self.lang;
-        ui.heading(l.t("Restore USB", "USB επαναφοράς"));
-        ui.label(l.t(
-            "One stick for all your PCs. It starts a PC whose Windows no longer works, lists the computers that \
-             back up to the same storage, and rebuilds the one you choose.",
-            "Ένα στικάκι για όλους τους υπολογιστές σου. Ξεκινά έναν υπολογιστή που δεν ανοίγει πια, δείχνει ποιοι \
-             υπολογιστές έχουν backup στον ίδιο χώρο, και ξαναστήνει αυτόν που θα διαλέξεις.",
-        ));
-        let mut run = None;
-        card(ui, |ui| {
-            ui.strong(l.t("1. On every PC", "1. Σε κάθε υπολογιστή"));
-            ui.label(l.t(
-                "Save its drivers next to the backups, so that the stick finds its network and disk.",
-                "Αποθήκευσε τους drivers του δίπλα στα backup, για να βρίσκει το στικάκι το δίκτυο και τον δίσκο του.",
-            ));
-            if ui.button(l.t("Save the drivers of this PC", "Αποθήκευση των drivers")).clicked() {
-                run = Some(true);
-            }
-        });
-        card(ui, |ui| {
-            ui.strong(l.t("2. Once, on any PC", "2. Μία φορά, σε έναν υπολογιστή"));
-            ui.label(l.t(
-                "Connect a USB stick of 8 GB or more. Everything on it is erased, after you confirm. \
-                 Make it again when you add a PC.",
-                "Σύνδεσε ένα USB από 8 GB και πάνω. Σβήνονται όλα όσα έχει, αφού το επιβεβαιώσεις. \
-                 Ξαναφτιάξ' το όταν προσθέσεις υπολογιστή.",
-            ));
-            if ui.button(l.t("Create the USB stick", "Δημιουργία USB")).clicked() {
-                run = Some(false);
-            }
-        });
-        if !self.form.s.system_image {
-            ui.colored_label(
-                WARN,
-                l.t(
-                    "The backup of this PC does not include Windows and the programs. Turn it on in the settings, \
-                     or the stick cannot rebuild this PC.",
-                    "Το backup αυτού του υπολογιστή δεν έχει τα Windows και τα προγράμματα. Ενεργοποίησέ το στις \
-                     ρυθμίσεις, αλλιώς το στικάκι δεν μπορεί να τον ξαναστήσει.",
-                ),
-            );
-        }
-        ui.weak(l.t(
-            "The stick contains no passwords. You need the NAS password and the encryption password to use it.",
-            "Το στικάκι δεν περιέχει κωδικούς. Για να το χρησιμοποιήσεις θα χρειαστείς τον κωδικό του NAS και τον \
-             κωδικό κρυπτογράφησης.",
-        ));
-        if let Some(export) = run {
-            self.notice = Some(if os::restore_usb(export) {
-                (GOOD, l.t("Continue in the window that opened.", "Συνέχισε στο παράθυρο που άνοιξε.").into())
-            } else {
-                (BAD, l.t("It did not start.", "Δεν ξεκίνησε.").into())
-            });
+        if !self.usb.page(ui, l, &self.client, self.form.s.system_image) {
+            self.notice = Some((WARN, declined(l).into()));
         }
     }
 
@@ -796,10 +835,21 @@ impl App {
         let f = &mut self.form;
         card(ui, |ui| {
             ui.strong(l.t("Where backups are stored", "Πού αποθηκεύονται"));
-            ui.checkbox(&mut f.use_nas, l.t("On a NAS (Windows share)", "Σε NAS (Windows share)"));
+            ui.checkbox(&mut f.use_nas, l.t("On a NAS or another server", "Σε NAS ή άλλον server"));
             if f.use_nas {
+                protocol_part(ui, l, f);
+                let p = f.protocol;
                 field(ui, l.t("NAS address", "Διεύθυνση NAS"), &mut f.host, "192.0.2.10", false);
-                field(ui, "Share", &mut f.share, "Backup", false);
+                if !p.is_folder() {
+                    field(ui, l.t("Port", "Θύρα (port)"), &mut f.port, &p.port().to_string(), false);
+                }
+                match p {
+                    Protocol::Smb => field(ui, "Share", &mut f.share, "Backup", false),
+                    _ => {
+                        let hint = l.t("empty: where the login leads", "κενό: εκεί που οδηγεί η σύνδεση");
+                        field(ui, l.t("Folder on the NAS", "Φάκελος στο NAS"), &mut f.share, hint, false)
+                    }
+                }
                 field(ui, l.t("User", "Χρήστης"), &mut f.user, "backup", false);
                 field(ui, l.t("NAS password", "Κωδικός NAS"), &mut f.nas_password, keep, true);
                 field(
@@ -811,7 +861,7 @@ impl App {
                 );
             }
             let name = if f.use_nas {
-                l.t("Folder inside the share", "Φάκελος μέσα στο share")
+                l.t("Folder of this PC in there", "Φάκελος αυτού του PC εκεί μέσα")
             } else {
                 l.t("Folder", "Φάκελος")
             };
@@ -823,7 +873,7 @@ impl App {
             field(ui, name, &mut f.s.repository, hint, false);
             password = password_part(ui, l, f, password_set, self.saving);
         });
-        if f.s.nas.is_some() {
+        if f.use_nas && f.protocol == Protocol::Smb && f.s.nas.is_some() {
             card(ui, |ui| {
                 ui.strong(l.t("Away from the NAS (advanced)", "Μακριά από το NAS (για προχωρημένους)"));
                 match &route {
@@ -937,7 +987,7 @@ impl App {
                 self.notice = None;
                 let some = |t: &str| (!t.is_empty()).then(|| t.to_string());
                 self.client.send(Request::Configure {
-                    settings: f.settings(),
+                    settings: Box::new(f.settings()),
                     nas_password: some(&f.nas_password),
                     repository_password: some(&f.repo_password),
                 });
@@ -1022,6 +1072,15 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.events();
+        if self.usb.running() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.page = Page::Usb;
+            let t = self.lang.t(
+                "Wait until this ends, and then close the window.",
+                "Περίμενε να τελειώσει και μετά κλείσε το παράθυρο.",
+            );
+            self.notice = Some((WARN, t.into()));
+        }
         egui::SidePanel::left("nav").exact_width(190.0).resizable(false).show(ctx, |ui| {
             egui::TopBottomPanel::bottom("foot").show_separator_line(false).show_inside(ui, |ui| self.footer(ui));
             self.sidebar(ui);
@@ -1043,7 +1102,9 @@ impl eframe::App for App {
                     });
                 });
             }
-            if let Some((c, t)) = &self.notice {
+            // Without the service every question fails, and its page already says so
+            let known = matches!(&self.status, Some(Err(e)) if self.notice.as_ref().is_some_and(|n| n.1 == *e));
+            if let Some((c, t)) = self.notice.as_ref().filter(|_| !known || self.page != Page::Overview) {
                 ui.colored_label(*c, t);
             }
             if self.page == Page::Log {
@@ -1209,6 +1270,78 @@ fn label(ui: &mut egui::Ui, name: &str) {
         ui.set_min_width(230.0);
         ui.label(name);
     });
+}
+
+fn protocol_name(l: Lang, p: Protocol) -> &'static str {
+    match p {
+        Protocol::Smb => "Samba / Windows share (SMB)",
+        Protocol::Sftp => "SFTP (SSH)",
+        Protocol::Ftps => l.t("FTPS (encrypted FTP)", "FTPS (κρυπτογραφημένο FTP)"),
+        Protocol::Ftp => l.t("FTP (not encrypted)", "FTP (χωρίς κρυπτογράφηση)"),
+        Protocol::Webdavs => "WebDAV (HTTPS)",
+        Protocol::Webdav => l.t("WebDAV (HTTP, not encrypted)", "WebDAV (HTTP, χωρίς κρυπτογράφηση)"),
+    }
+}
+
+/// The protocol, and what the user should know about the chosen one.
+fn protocol_part(ui: &mut egui::Ui, l: Lang, f: &mut Form) {
+    let before = f.protocol;
+    ui.horizontal(|ui| {
+        label(ui, l.t("Protocol", "Πρωτόκολλο"));
+        egui::ComboBox::from_id_salt("protocol")
+            .width(348.0)
+            .height(320.0)
+            .selected_text(protocol_name(l, f.protocol))
+            .show_ui(ui, |ui| {
+                for p in Protocol::ALL {
+                    ui.selectable_value(&mut f.protocol, p, protocol_name(l, p));
+                }
+            });
+    });
+    if f.protocol != before {
+        f.port.clear();
+        f.any_certificate = false;
+    }
+    match f.protocol {
+        Protocol::Ftp | Protocol::Webdav => {
+            ui.colored_label(
+                WARN,
+                l.t(
+                    "The NAS password travels unencrypted, so others on the network can read it. The backups \
+                     themselves stay encrypted. SFTP is safer, if the NAS has it.",
+                    "Ο κωδικός του NAS ταξιδεύει χωρίς κρυπτογράφηση, άρα μπορεί να τον διαβάσει κάποιος στο δίκτυο. \
+                     Τα ίδια τα backup μένουν κρυπτογραφημένα. Το SFTP είναι πιο ασφαλές, αν το έχει το NAS.",
+                ),
+            );
+        }
+        Protocol::Ftps | Protocol::Webdavs => {
+            ui.checkbox(
+                &mut f.any_certificate,
+                l.t(
+                    "Accept the certificate that my NAS made itself",
+                    "Δέξου το πιστοποιητικό που έφτιαξε το ίδιο το NAS",
+                ),
+            );
+        }
+        Protocol::Sftp if f.host_key.is_some() => {
+            ui.horizontal(|ui| {
+                ui.weak(l.t(
+                    "The password is sent only to the server that you saved.",
+                    "Ο κωδικός στέλνεται μόνο στον server που αποθήκευσες.",
+                ));
+                if ui.button(l.t("Trust a new server", "Εμπιστοσύνη σε νέο server")).clicked() {
+                    f.host_key = None;
+                }
+            });
+        }
+        Protocol::Sftp => {
+            ui.weak(l.t(
+                "Save remembers this server. Later the password is sent only to the same one.",
+                "Η αποθήκευση θυμάται αυτόν τον server. Μετά ο κωδικός στέλνεται μόνο στον ίδιο.",
+            ));
+        }
+        Protocol::Smb => {}
+    }
 }
 
 fn field(ui: &mut egui::Ui, name: &str, value: &mut String, hint: &str, secret: bool) {

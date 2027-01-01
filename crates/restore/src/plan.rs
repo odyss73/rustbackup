@@ -2,7 +2,9 @@
 
 use rustbackup_core::config::Nas;
 use rustbackup_core::proto::Snapshot;
-use rustbackup_core::restore_kit::{Computer, COMPUTERS, DRIVERS, KIT};
+#[cfg(test)]
+use rustbackup_core::restore_kit::COMPUTERS;
+use rustbackup_core::restore_kit::{Computer, Storage, DRIVERS, KIT};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -20,27 +22,21 @@ pub struct StickConfig {
 pub struct Unfinished {
     pub computer: String,
     /// Folder of the repository, relative to the storage it was found in.
-    pub repository: PathBuf,
+    pub repository: String,
     pub files: String,
 }
 pub const UNFINISHED: &str = "rustbackup-unfinished.json";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Repository {
-    pub root: PathBuf,
-    /// Relative to `root`.
-    pub folder: PathBuf,
+    /// Relative to the storage.
+    pub folder: String,
     pub name: String,
 }
 
-impl Repository {
-    pub fn path(&self) -> PathBuf {
-        self.root.join(&self.folder)
-    }
-}
-
-fn is_repository(p: &Path) -> bool {
-    p.join("config").is_file() && ["data", "keys", "snapshots"].iter().all(|d| p.join(d).is_dir())
+fn is_repository(inside: &[(String, bool)]) -> bool {
+    let has = |name: &str, folder| inside.iter().any(|(n, d)| n == name && *d == folder);
+    has("config", false) && ["data", "keys", "snapshots"].iter().all(|d| has(d, true))
 }
 
 fn folders(p: &Path) -> Vec<PathBuf> {
@@ -57,28 +53,29 @@ fn json<T: serde::de::DeserializeOwned>(p: &Path) -> Option<T> {
 
 /// Every repository in the first two levels of folders, one per computer. The name comes
 /// from the note that the service of that computer leaves, or else from the folder.
-pub fn find_repositories(root: &Path) -> Vec<Repository> {
+pub fn find_repositories(at: &Storage) -> Vec<Repository> {
+    // What cannot be read is not a repository
+    let inside = |dir: &str| at.list(dir).unwrap_or_default();
+    let folders = |list: Vec<(String, bool)>| list.into_iter().filter(|(n, d)| *d && n != KIT).map(|(n, _)| n);
     let mut found = Vec::new();
-    for a in folders(root) {
-        if is_repository(&a) {
+    for a in folders(inside("")) {
+        let list = inside(&a);
+        if is_repository(&list) {
             found.push(a);
         } else {
-            found.extend(folders(&a).into_iter().filter(|b| is_repository(b)));
+            found.extend(folders(list).map(|b| format!("{a}/{b}")).filter(|b| is_repository(&inside(b))));
         }
     }
-    let notes: Vec<Computer> = std::fs::read_dir(root.join(KIT).join(COMPUTERS))
-        .map(|d| d.flatten().filter_map(|e| json(&e.path())).collect())
-        .unwrap_or_default();
+    let notes = at.computers().unwrap_or_default();
     let key = |s: &str| s.replace('\\', "/").trim_matches('/').to_lowercase();
     found
         .into_iter()
-        .filter_map(|p| {
-            let folder = p.strip_prefix(root).ok()?.to_path_buf();
-            let text = folder.to_string_lossy().into_owned();
-            let names: Vec<_> =
-                notes.iter().filter(|n| key(&n.repository) == key(&text)).map(|n| n.computer.as_str()).collect();
-            let name = if names.is_empty() { text } else { format!("{} (folder {text})", names.join(", ")) };
-            Some(Repository { root: root.into(), folder, name })
+        .map(|folder| {
+            let mine = notes.iter().filter(|(_, n)| key(&n.repository) == key(&folder));
+            let names: Vec<_> = mine.map(|(_, n)| n.computer.as_str()).collect();
+            let name =
+                if names.is_empty() { folder.clone() } else { format!("{} (folder {folder})", names.join(", ")) };
+            Repository { folder, name }
         })
         .collect()
 }
@@ -129,6 +126,19 @@ pub fn files_args(snapshot: &str, target: &Path) -> Vec<OsString> {
     }
     a.extend(["--".into(), format!("{snapshot}:/C").into()]);
     a
+}
+
+/// True when the content is back and only a date, an attribute or a permission is not. restic
+/// says so for every link whose target does not exist, for example.
+pub fn only_details(error: &str) -> bool {
+    const DETAILS: [&str; 5] = [
+        "error restoring creation time for",
+        "error restoring file attributes for",
+        "error restoring security descriptor for",
+        "set EA failed",
+        "failed to restore timestamp",
+    ];
+    DETAILS.iter().any(|d| error.contains(d))
 }
 
 pub fn partition_script(disk: u32, efi: char, windows: char) -> String {
@@ -227,11 +237,11 @@ mod tests {
         fs::create_dir_all(&notes).unwrap();
         fs::write(notes.join("a.json"), r#"{"computer":"TOWER","model":"M","repository":"Office\\Desktop"}"#).unwrap();
         fs::write(notes.join("b.json"), "damaged").unwrap();
-        let r = find_repositories(d.path());
+        let r = find_repositories(&Storage::Folder(d.path().into()));
         assert_eq!(r.len(), 2);
         assert!(r[0].name.starts_with("TOWER (folder office"), "{}", r[0].name);
         assert_eq!(r[1].name, "restic");
-        assert_eq!(r[1].path(), d.path().join("restic"));
+        assert_eq!(r[0].folder, "office/desktop");
     }
 
     fn snapshot(id: &str, day: u32, tag: &str, paths: &[&str]) -> Snapshot {
@@ -251,6 +261,13 @@ mod tests {
         assert_eq!(tagged(&all, "system").iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
         assert_eq!(letters(&all[2]), ['C', 'D']);
         assert!(letters(&all[0]).is_empty());
+    }
+
+    #[test]
+    fn a_lost_date_is_not_a_lost_file() {
+        assert!(only_details(r"\Users\me\link: error restoring creation time for: W:\Users\me\link : not found"));
+        assert!(!only_details(r"\Users\me\a.txt: Access is denied."));
+        assert!(!only_details(r"\Users\me\link: symlink D:\x W:\Users\me\link: A privilege is not held."));
     }
 
     #[test]

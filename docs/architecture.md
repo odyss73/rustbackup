@@ -7,7 +7,7 @@
         |  child processes in a job object, JSON on stdout
  restic.exe  <---- wimlib-imagex.exe (system image, streamed)
         |
- repository on a NAS share or in a folder
+ repository on a NAS share, in a folder, or behind rclone.exe on an SFTP, FTP or WebDAV server
 ```
 
 | Crate | Contents |
@@ -49,6 +49,17 @@ unfinished and runs again without waiting for its usual time.
 in [remote-route.md](remote-route.md). `reach` in `engine.rs` decides before each job: local network,
 route, or wait.
 
+## Protocols
+
+`Nas::protocol` in `config.rs` names the protocol. Windows opens a share as a folder. For the
+others `remote.rs` starts rclone: restic talks to `rclone serve restic`, and `Storage` in
+`restore_kit.rs` reads and writes the few files that rustbackup keeps next to the repositories.
+
+- rclone gets everything through its environment and uses no configuration file.
+- When the settings are saved, `host_key` asks an SFTP server for its public key. rclone then
+  refuses any other server before it sends the password.
+- The free space is read once for each job, and FTP does not tell it.
+
 ## Rules that protect data
 
 - Retention groups snapshots by host **and tag**. Grouping by host alone would let a system
@@ -61,6 +72,15 @@ route, or wait.
 
 `scripts/restore-usb.ps1` takes the Windows RE image of the PC it runs on, adds the network and
 storage drivers of all PCs, restic, wimlib and `rustbackup-restore.exe`, and writes it to a stick.
+
+Windows RE is taken from where Windows says, else from any partition that still has it, else from
+the `sources\install.wim` or `install.esd` of an opened Windows ISO. A PC without it stops in the
+first step, before the stick is touched.
+
+The panel runs the script as administrator, without a window, and shows the JSON lines it
+prints (`crates/gui/src/usb.rs`). It ends the script when nothing was reported, read or written for
+eight minutes. Drivers for graphics, sound and printers are left out: they are large, and Windows
+finds them itself after a restore.
 
 The storage holds one folder that no single PC owns:
 

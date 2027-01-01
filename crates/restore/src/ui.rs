@@ -4,6 +4,8 @@
 use crate::os;
 use anyhow::{Context, Result};
 use std::io::{BufRead, Write};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 /// Standard input ended, so nobody can answer any more.
 #[derive(Debug)]
@@ -72,6 +74,41 @@ pub fn choose(prompt: &str, n: usize, default: Option<usize>) -> Result<usize> {
     }
 }
 
+/// Rewrites one line every second while `work` runs, so that a quiet step does not look stuck.
+pub fn watch<T>(line: impl Fn(Duration) -> String + Send, work: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    std::thread::scope(|s| {
+        let (tx, rx) = channel::<()>();
+        s.spawn(move || {
+            while rx.recv_timeout(Duration::from_secs(1)) == Err(RecvTimeoutError::Timeout) {
+                progress(&line(start.elapsed()));
+            }
+            // Only if there was a line to end
+            if start.elapsed() >= Duration::from_secs(1) {
+                println!();
+            }
+        });
+        let r = work();
+        drop(tx);
+        r
+    })
+}
+
+/// `watch` for work that says nothing about how far it is.
+pub fn busy<T>(text: &str, work: impl FnOnce() -> T) -> T {
+    println!("{text} ...");
+    watch(|t| format!("  still working, {}", clock(t)), work)
+}
+
+pub fn clock(t: Duration) -> String {
+    let s = t.as_secs();
+    if s < 3600 {
+        format!("{}:{:02}", s / 60, s % 60)
+    } else {
+        format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
+    }
+}
+
 /// Rewrites one line on the screen.
 pub fn progress(text: &str) {
     print!("\r{text:<78}");
@@ -83,5 +120,19 @@ pub fn size(b: u64) -> String {
         1_000_000_000_000.. => format!("{:.2} TB", b as f64 / 1e12),
         1_000_000_000.. => format!("{:.0} GB", b as f64 / 1e9),
         _ => format!("{:.0} MB", b as f64 / 1e6),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watching_ends_with_the_work_and_keeps_its_result() {
+        let start = Instant::now();
+        assert_eq!(busy("Test", || 7), 7);
+        assert!(start.elapsed() < Duration::from_millis(900), "a short step does not wait for the clock");
+        assert_eq!(clock(Duration::from_secs(59)), "0:59");
+        assert_eq!(clock(Duration::from_secs(3_725)), "1:02:05");
     }
 }

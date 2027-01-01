@@ -24,12 +24,14 @@ foreach ($at in $headers.Keys) {
 }
 [IO.File]::WriteAllBytes("$root\vars.fd", $vars)
 
+# The network card and the disk controller that VirtualBox gives to a Windows 11 PC. The
+# runner has neither, so only the recovery system itself can know them.
 $options = @('-machine', 'q35', '-accel', 'tcg,thread=multi,tb-size=1024', '-cpu', 'Nehalem', '-smp', '4', '-m', '4096',
     '-drive', "if=pflash,format=raw,readonly=on,file=`"$firmware\edk2-x86_64-code.fd`"",
     '-drive', "if=pflash,format=raw,file=$root\vars.fd",
     '-drive', "if=none,id=stick,format=vpc,snapshot=on,file=$root\stick.vhd", '-device', 'qemu-xhci', '-device', 'usb-storage,drive=stick,removable=on,bootindex=0',
-    '-drive', "if=none,id=pc,format=qcow2,file=$root\pc.qcow2", '-device', 'nvme,drive=pc,serial=rbtest',
-    '-netdev', 'user,id=n', '-device', 'e1000e,netdev=n', '-display', 'none', '-vga', 'std',
+    '-drive', "if=none,id=pc,format=qcow2,file=$root\pc.qcow2", '-device', 'ide-hd,drive=pc,bus=ide.0',
+    '-netdev', 'user,id=n', '-device', 'e1000,netdev=n', '-display', 'none', '-vga', 'std',
     '-monitor', 'tcp:127.0.0.1:4444,server,nowait')
 $p = Start-Process "$qemu\qemu-system-x86_64.exe" -ArgumentList $options -PassThru -RedirectStandardError "$root\qemu.txt" -WindowStyle Hidden
 Start-Sleep -Seconds 5
@@ -68,7 +70,8 @@ try {
     Start-Sleep -Seconds 30
     Show-Screen 'disks'
     foreach ($a in '0', '1', 'ERASE 0') { Send-Line $a; Start-Sleep -Seconds 5 }
-    Start-Sleep -Seconds 330
+    # The very many files of the test image need minutes without hardware acceleration
+    Start-Sleep -Seconds 780
     Show-Screen 'end'
     Send-Monitor 'quit'
     if (-not $p.WaitForExit(30000)) { throw 'The virtual PC did not stop.' }
@@ -88,6 +91,12 @@ if (-not [int][char]$part.DriveLetter) { $part | Add-PartitionAccessPath -Assign
 $w = $part.DriveLetter
 if ((Get-Content "${w}:\rb-files\me\letter.txt") -ne 'my letter') { throw 'The files were not restored.' }
 if ((Get-Content "${w}:\Program Files\App\app.txt") -ne 'from the image') { throw 'The programs were not restored.' }
+# Drive C does not exist in the recovery system, where a link to a folder on it is made
+$link = Get-Item -LiteralPath "${w}:\rb-files\to-folder" -Force
+if (-not ($link.Attributes -band [IO.FileAttributes]::Directory) -or "$($link.Target)" -notmatch 'rb-files.me$') { throw 'The link to a folder became another kind of link.' }
+$errors = @(Get-Content "${w}:\rustbackup-restore-logs\not-restored.txt")
+$errors | Out-Host
+if ($errors.Count -ne 1 -or $errors[0] -notmatch 'to-nothing') { throw 'Only the dead link may be named.' }
 if (Test-Path "${w}:\rustbackup-unfinished.json") { throw 'The restore did not end.' }
 Dismount-DiskImage -ImagePath "$root\pc-copy.vhdx" | Out-Null
 Write-Host 'Boot test OK'

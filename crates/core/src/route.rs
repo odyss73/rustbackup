@@ -114,7 +114,8 @@ mod tests {
     #[test]
     fn the_share_and_the_folder_stay_the_same() {
         let mac = Some("00-11-22-33-44-55".into());
-        let nas = Nas { host: "192.0.2.10".into(), share: "Backup".into(), user: "u".into(), mac };
+        let nas =
+            Nas { host: "192.0.2.10".into(), share: "Backup".into(), user: "u".into(), mac, ..Default::default() };
         let s = Settings { repository: "restic".into(), nas: Some(nas), ..Default::default() };
         assert_eq!(example().repository_url(&s), r"\\100.64.0.10\Backup\restic");
         assert_eq!(example().share(&s).unwrap().mac, None);

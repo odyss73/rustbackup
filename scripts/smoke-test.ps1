@@ -58,6 +58,12 @@ do { $s = Get-State } until ($s.job.progress.files_total -gt 0 -or [datetime]$s.
 & $svc pause
 $s = Wait-For 'pause' { param($s) $s.phase -eq 'paused' }
 if (-not $s.job.progress.held) { & $svc log; throw 'The job was not held.' }
+# The installer asks before it stops a job, and finds it like this
+function Test-Job {
+    $p = Start-Process cmd.exe -ArgumentList "/C `"`"$svc`" status | findstr /R /C:`"job.: {`"`"" -PassThru -Wait -WindowStyle Hidden
+    $p.ExitCode -eq 0
+}
+if (-not (Test-Job)) { throw 'The installer would not see the running job.' }
 $started = $s.job.started; $done = $s.job.progress.bytes_done; $read = $s.job.progress.io_read
 Start-Sleep -Seconds 20
 $s = Get-State
@@ -67,6 +73,7 @@ $s = Wait-For 'resume' { param($s) $s.phase -eq 'running' -or [datetime]$s.histo
 if ($s.job -and $s.job.started -ne $started) { throw 'It started again.' }
 $s = Wait-For 'backup after the pause' { param($s) [datetime]$s.history.files_ok -gt $before -and -not $s.job }
 if ($s.history.last_warnings -ne 0 -or $s.history.last_error) { & $svc log; throw 'The pause broke the backup.' }
+if (Test-Job) { throw 'The installer sees a job that has ended.' }
 $open.Close()
 Write-Host "ok: held at $done bytes and continued"
 
